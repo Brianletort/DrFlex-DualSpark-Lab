@@ -200,6 +200,80 @@ class OperationPlan(StrictModel):
         for group in node_groups:
             if group is not None and set(group) != {"node-0", "node-1"}:
                 raise ValueError("node operation commands require node-0 and node-1")
+        probe_contracts = (
+            (
+                "preflight",
+                self.preflight,
+                (
+                    "architecture",
+                    "roce",
+                    "disk",
+                    "memory",
+                    "hold",
+                    "rank_presence",
+                    "model_identity",
+                    "pin_evidence",
+                ),
+            ),
+            (
+                "status",
+                self.status,
+                ("hold", "rank_presence", "rank_health", "model_identity"),
+            ),
+            ("logs", self.logs, ("logs",)),
+            ("fetch_before", self.fetch_before, ("pin_evidence",)),
+            ("fetch_after", self.fetch_after, ("pin_evidence",)),
+            ("hold", self.hold, ("hold",)),
+            ("rank_absence", self.rank_absence, ("rank_absence",)),
+            ("rank_health", self.rank_health, ("rank_health",)),
+        )
+        for label, group, expected_kinds in probe_contracts:
+            if group is None:
+                continue
+            for node_ref, commands in group.items():
+                kinds = tuple(command.kind for command in commands)
+                if kinds != expected_kinds:
+                    raise ValueError(
+                        f"{label} operation kinds must be exactly {expected_kinds}"
+                    )
+                if any(command.node_ref != node_ref for command in commands):
+                    raise ValueError(f"{label} command is bound to the wrong node")
+        mutation_contracts = (
+            ("fetch", self.fetch, "fetch"),
+            ("stop", self.stop, "stop"),
+        )
+        for label, group, expected_kind in mutation_contracts:
+            if group is None:
+                continue
+            for node_ref, mutation_commands in group.items():
+                if (
+                    len(mutation_commands) != 1
+                    or mutation_commands[0].kind != expected_kind
+                    or mutation_commands[0].node_ref != node_ref
+                ):
+                    raise ValueError(
+                        f"{label} requires one correctly bound {expected_kind} command"
+                    )
+        single_contracts = (
+            ("start_worker", self.start_worker, "start_worker"),
+            ("start_leader", self.start_leader, "start_leader"),
+        )
+        for label, single_mutations, expected_kind in single_contracts:
+            if single_mutations is not None and (
+                len(single_mutations) != 1
+                or single_mutations[0].kind != expected_kind
+            ):
+                raise ValueError(f"{label} requires exactly one {expected_kind} command")
+        probe_singles = (
+            ("worker_readiness", self.worker_readiness, "worker_readiness"),
+            ("model_identity", self.model_identity, "model_identity"),
+        )
+        for label, probe_commands, expected_kind in probe_singles:
+            if probe_commands is not None and (
+                len(probe_commands) != 1
+                or probe_commands[0].kind != expected_kind
+            ):
+                raise ValueError(f"{label} requires exactly one {expected_kind} probe")
         if self.rollback_profile is not None:
             reference = Path(self.rollback_profile)
             if reference.is_absolute() or ".." in reference.parts:
@@ -302,6 +376,51 @@ class Profile(StrictModel):
         if self.operations is not None:
             if self.operations.rollback_profile not in (None, self.rollback_target):
                 raise ValueError("operation plan rollback reference does not match profile")
+            worker_ref = self.launch.rank_0.node_ref
+            leader_ref = self.launch.rank_1.node_ref
+            if self.operations.start_worker and (
+                self.operations.start_worker[0].node_ref != worker_ref
+            ):
+                raise ValueError("start_worker command is bound to the wrong node")
+            if self.operations.worker_readiness and (
+                self.operations.worker_readiness[0].node_ref != worker_ref
+            ):
+                raise ValueError("worker_readiness probe is bound to the wrong node")
+            if self.operations.start_leader and (
+                self.operations.start_leader[0].node_ref != leader_ref
+            ):
+                raise ValueError("start_leader command is bound to the wrong node")
+            if self.operations.model_identity and (
+                self.operations.model_identity[0].node_ref != leader_ref
+            ):
+                raise ValueError("model_identity probe is bound to the wrong node")
+            for pin_group in (
+                self.operations.preflight,
+                self.operations.fetch_before,
+                self.operations.fetch_after,
+            ):
+                if pin_group is not None:
+                    for pin_commands in pin_group.values():
+                        pin_command = next(
+                            item
+                            for item in pin_commands
+                            if item.kind == "pin_evidence"
+                        )
+                        if (
+                            pin_command.argv[6] != self.model.revision
+                            or pin_command.argv[8] != self.runtime.image_digest
+                        ):
+                            raise ValueError(
+                                "pin evidence command IDs must match profile pins"
+                            )
+            if self.operations.fetch is not None:
+                for fetch_commands in self.operations.fetch.values():
+                    fetch_command = fetch_commands[0]
+                    if (
+                        fetch_command.argv[4] != self.model.revision
+                        or fetch_command.argv[6] != self.runtime.image_digest
+                    ):
+                        raise ValueError("fetch command IDs must match profile pins")
         if self.topology.tensor_parallel != self.serving.tensor_parallel:
             raise ValueError("topology tensor_parallel must match serving tensor_parallel")
         if (
@@ -347,6 +466,13 @@ def validate_profile(path: Path) -> Profile:
 def load_profile_secure(path: Path, allowed_root: Path) -> Profile:
     """Load a profile once without following symlinks inside an allowed root."""
     root = allowed_root.resolve(strict=True)
+    root_metadata = root.stat()
+    if (
+        not stat.S_ISDIR(root_metadata.st_mode)
+        or root_metadata.st_uid != os.getuid()
+        or stat.S_IMODE(root_metadata.st_mode) & 0o022
+    ):
+        raise ProfileError("profile root owner/type/mode is unsafe or writable")
     if not path.is_absolute() or path.is_symlink():
         raise ProfileError("profile path must be absolute and not a symlink")
     resolved = path.resolve(strict=True)
@@ -358,8 +484,12 @@ def load_profile_secure(path: Path, allowed_root: Path) -> Profile:
         raise ProfileError("profile could not be opened safely") from exc
     try:
         metadata = os.fstat(descriptor)
-        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid():
-            raise ProfileError("profile owner/type is unsafe")
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != os.getuid()
+            or stat.S_IMODE(metadata.st_mode) & 0o022
+        ):
+            raise ProfileError("profile owner/type/mode is unsafe or writable")
         chunks: list[bytes] = []
         size = 0
         while True:

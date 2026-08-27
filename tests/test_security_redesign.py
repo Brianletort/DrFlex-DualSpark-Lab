@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import multiprocessing
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -15,8 +16,17 @@ from drflex_lab.commands import (
     parse_probe_output,
 )
 from drflex_lab.executor import CommandRequest, SubprocessExecutor
-from drflex_lab.inventory import InventoryError, load_inventory
-from drflex_lab.profiles import HealthSpec, OperationPlan
+from drflex_lab.inventory import (
+    InventoryError,
+    load_inventory,
+    load_inventory_layout,
+)
+from drflex_lab.profiles import (
+    HealthSpec,
+    OperationPlan,
+    ProfileError,
+    load_profile_secure,
+)
 from drflex_lab.state import LifecycleState, OperationLock, StateError, StateStore
 
 
@@ -63,7 +73,13 @@ def test_probe_commands_enforce_kind_specific_executable_and_flags() -> None:
         {
             "kind": "hold",
             "phase": "preflight",
-            "argv": ["/opt/drflex/libexec/lab-probe", "--kind", "hold"],
+            "argv": [
+                "/opt/drflex/libexec/lab-probe",
+                "--kind",
+                "hold",
+                "--node",
+                "node-0",
+            ],
         }
     )
     assert command.kind == "hold"
@@ -75,6 +91,51 @@ def test_probe_commands_enforce_kind_specific_executable_and_flags() -> None:
                 "argv": ["/opt/drflex/libexec/lab-probe", "--kind", "architecture"],
             }
         )
+
+
+@pytest.mark.parametrize(
+    ("kind", "argv"),
+    [
+        ("architecture", ["--node", "node-0", "--path", "/tmp"]),
+        ("hold", ["--node", "node-2"]),
+        ("roce", ["--node", "node-0", "--interface", "../net0"]),
+        ("logs", ["--node", "node-0", "--lines", "0"]),
+        ("logs", ["--node", "node-0", "--lines", "1000000"]),
+        ("disk", ["--node", "node-0", "--lines", "10"]),
+    ],
+)
+def test_probe_argument_contracts_are_kind_specific(
+    kind: str, argv: list[str]
+) -> None:
+    phase = "logs" if kind == "logs" else "preflight"
+    with pytest.raises(ValueError, match="contract|node|interface|lines"):
+        ProbeCommand.model_validate(
+            {
+                "kind": kind,
+                "phase": phase,
+                "argv": [
+                    "/opt/drflex/libexec/lab-probe",
+                    "--kind",
+                    kind,
+                    *argv,
+                ],
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    ("kind", "argv"),
+    [
+        ("stop", ["/opt/drflex/libexec/stop-rank", "--node", "node-2"]),
+        ("start_worker", ["/opt/drflex/libexec/start-worker", "--force"]),
+        ("fetch", ["/opt/drflex/libexec/fetch-model", "--revision", "main"]),
+    ],
+)
+def test_mutation_argument_contracts_reject_unknown_or_mutable_values(
+    kind: str, argv: list[str]
+) -> None:
+    with pytest.raises(ValueError, match="contract|node|immutable"):
+        MutationCommand.model_validate({"kind": kind, "argv": argv})
 
 
 def test_operation_plan_rejects_generic_argv_in_read_only_phases() -> None:
@@ -205,6 +266,33 @@ def test_executor_timeout_terminates_then_kills_without_unbounded_capture(tmp_pa
     assert len(receipt.stdout.encode()) <= 200
 
 
+def test_executor_bounds_post_exit_drain_when_grandchild_holds_pipes(tmp_path: Path) -> None:
+    helper = tmp_path / "fork.py"
+    helper.write_text(
+        "import os,time\n"
+        "if os.fork() == 0:\n"
+        "    time.sleep(5)\n"
+        "    os._exit(0)\n"
+        "os._exit(0)\n"
+    )
+    started = time.monotonic()
+    receipt = SubprocessExecutor(command_timeout=0.1, output_limit=128).run_local(
+        CommandRequest(node_ref=None, argv=(sys.executable, str(helper)))
+    )
+    assert time.monotonic() - started < 1
+    assert receipt.exit_code == 0
+
+
+def test_executor_replaces_invalid_utf8_within_bounds(tmp_path: Path) -> None:
+    helper = tmp_path / "bytes.py"
+    helper.write_text("import os\nos.write(1, b'\\xff' * 1000)\n")
+    receipt = SubprocessExecutor(command_timeout=1, output_limit=64).run_local(
+        CommandRequest(node_ref=None, argv=(sys.executable, str(helper)))
+    )
+    assert "\ufffd" in receipt.stdout
+    assert receipt.truncated is True
+
+
 def test_redaction_covers_target_user_and_host_independently(tmp_path: Path) -> None:
     emitter = tmp_path / "errors.py"
     emitter.write_text(
@@ -275,6 +363,28 @@ def test_inventory_rejects_symlinked_or_insecure_runtime_directories(tmp_path: P
     }
     with pytest.raises(InventoryError, match="state.*symlink|symlink.*state"):
         load_inventory(path, env)
+
+
+def test_layout_rejects_relative_nonexistent_xdg_root(tmp_path: Path) -> None:
+    path = tmp_path / "inventory.yaml"
+    text = _inventory_text(tmp_path).replace(
+        f"state_directory: {tmp_path / 'state'}\n",
+        "state_directory: null\n",
+    )
+    path.write_text(text)
+    path.chmod(0o600)
+    with pytest.raises(InventoryError, match="absolute|normalized"):
+        load_inventory_layout(path, {"XDG_STATE_HOME": "../relative"})
+
+
+def test_secure_profile_rejects_group_writable_file(tmp_path: Path) -> None:
+    root = tmp_path / "profiles"
+    root.mkdir(mode=0o700)
+    profile = root / "profile.yaml"
+    profile.write_text("{}")
+    profile.chmod(0o620)
+    with pytest.raises(ProfileError, match="writable|mode"):
+        load_profile_secure(profile, root)
 
 
 def _lock_holder(

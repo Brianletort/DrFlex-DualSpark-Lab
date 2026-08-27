@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import stat
 import time
 import urllib.request
 import uuid
@@ -59,6 +60,8 @@ class HttpProbeResponse(BaseModel):
 
     status_code: int
     body: bytes
+    final_url: str
+    redirected: bool
 
 
 class HttpProbe(Protocol):
@@ -70,11 +73,30 @@ class UrllibHttpProbe:
     """Small production HTTP probe with a fixed response limit."""
 
     def get(self, url: str, *, timeout: float) -> HttpProbeResponse:
-        with urllib.request.urlopen(url, timeout=timeout) as response:
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(
+                self,
+                request: object,
+                file_pointer: object,
+                code: int,
+                message: str,
+                headers: object,
+                new_url: str,
+            ) -> None:
+                return None
+
+        opener = urllib.request.build_opener(NoRedirect())
+        with opener.open(url, timeout=timeout) as response:
             body = response.read(64 * 1024 + 1)
             if len(body) > 64 * 1024:
                 raise LifecycleError("HTTP health response exceeded size limit")
-            return HttpProbeResponse(status_code=response.status, body=body)
+            final_url = response.geturl()
+            return HttpProbeResponse(
+                status_code=response.status,
+                body=body,
+                final_url=final_url,
+                redirected=final_url != url,
+            )
 
 
 class HealthBody(BaseModel):
@@ -112,13 +134,30 @@ class Orchestrator:
         self.inventory = inventory
         self.profile = profile
         self.profile_path = self._canonical_profile_path(profile_ref)
-        self.state_store = StateStore(inventory.state_directory)
+        self.state_store = StateStore(
+            inventory.state_directory,
+            expected_identity=inventory.state_directory_identity,
+        )
+        self._artifact_directory_fd: int | None = os.open(
+            inventory.artifact_directory,
+            os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0),
+        )
+        artifact_metadata = os.fstat(self._artifact_directory_fd)
+        if (
+            not stat.S_ISDIR(artifact_metadata.st_mode)
+            or (artifact_metadata.st_dev, artifact_metadata.st_ino)
+            != inventory.artifact_directory_identity
+        ):
+            os.close(self._artifact_directory_fd)
+            self._artifact_directory_fd = None
+            raise LifecycleError("artifact directory identity changed")
         self.executor = executor or SubprocessExecutor(
             ssh_executable=inventory.ssh_executable,
             connect_timeout=inventory.connection_timeout_seconds,
             command_timeout=inventory.command_timeout_seconds,
             sensitive_values=inventory.sensitive_values,
             artifact_directory=inventory.artifact_directory,
+            artifact_directory_identity=inventory.artifact_directory_identity,
         )
         self.http_probe = http_probe or UrllibHttpProbe()
         self.clock = clock or (lambda: datetime.now(UTC))
@@ -126,6 +165,12 @@ class Orchestrator:
         self._receipts: list[dict[str, object]] = []
         self._current: LifecycleState | None = None
         self._mutation_started = False
+
+    def __del__(self) -> None:
+        descriptor = getattr(self, "_artifact_directory_fd", None)
+        if descriptor is not None:
+            os.close(descriptor)
+            self._artifact_directory_fd = None
 
     def _canonical_profile_path(self, profile_ref: str | Path | None) -> Path:
         root = self.inventory.allowed_profile_root.resolve(strict=False)
@@ -263,6 +308,30 @@ class Orchestrator:
             raise LifecycleError("typed hold probes are missing")
         self._run_probe_nodes(plan.hold)
 
+    def _probe_api(self, *, require_target_model: bool) -> dict[str, object]:
+        url = self.inventory.api_base_url.rstrip("/") + self.profile.health.endpoint
+        response = self.http_probe.get(
+            url, timeout=self.inventory.command_timeout_seconds
+        )
+        if response.redirected or response.final_url != url:
+            raise LifecycleError("HTTP redirect or final URL mismatch")
+        if response.status_code != self.profile.health.expected_status:
+            raise LifecycleError("HTTP status mismatch")
+        try:
+            body = HealthBody.model_validate_json(response.body)
+        except ValidationError as exc:
+            raise LifecycleError("HTTP health body schema mismatch") from exc
+        if (
+            require_target_model
+            and body.model_id != self.profile.health.served_model_name
+        ):
+            raise LifecycleError("HTTP served model identity mismatch")
+        return {
+            "status_code": response.status_code,
+            "current_model_id": body.model_id,
+            "final_url_match": True,
+        }
+
     def _best_effort_failed(self, exc: BaseException) -> None:
         if not self._mutation_started or self._current is None:
             return
@@ -298,6 +367,15 @@ class Orchestrator:
 
     def preflight(self) -> LifecycleState:
         """Run strict read-only probes and persist a short-lived receipt."""
+        operation_id = uuid.uuid4().hex
+        with OperationLock(
+            self.inventory.state_directory / "operation.lock",
+            operation_id=operation_id,
+            expected_directory_identity=self.inventory.state_directory_identity,
+        ):
+            return self._preflight_locked()
+
+    def _preflight_locked(self) -> LifecycleState:
         plan = self._plan()
         assert plan.preflight is not None
         self._verify_profile_file()
@@ -312,90 +390,66 @@ class Orchestrator:
             raise LifecycleError(
                 f"explicit operator recovery required from {current.state} state"
             )
-        operation_id = uuid.uuid4().hex
-        with OperationLock(
-            self.inventory.state_directory / "operation.lock", operation_id=operation_id
-        ):
-            current = self.state_store.read()
-            if current is not None and current.state in (
-                "stopping",
-                "starting_worker",
-                "starting_leader",
-                "verifying",
-                "failed",
-            ):
-                raise LifecycleError(
-                    f"explicit operator recovery required from {current.state} state"
-                )
-            revision = current.revision + 1 if current is not None else 0
-            rollback_profile = current.rollback_profile if current is not None else None
-            rollback_digest = (
-                current.rollback_profile_digest if current is not None else None
-            )
-            if current is not None and current.state == "healthy":
-                rollback_profile = current.active_profile
-                rollback_digest = current.active_profile_digest
-            initial = LifecycleState.new(
-                state="idle",
-                target_profile=str(self.profile_path),
-                target_profile_digest=profile_digest(self.profile),
-                inventory_digest=self.inventory.digest,
-                rollback_profile=rollback_profile,
-                rollback_profile_digest=rollback_digest,
-            ).model_copy(update={"revision": revision})
-            self._current = self._persist(initial)
-            try:
-                results = self._run_probe_nodes(plan.preflight)
-                required = {
-                    "architecture",
-                    "roce",
-                    "disk",
-                    "memory",
-                    "hold",
-                    "rank_presence",
-                    "model_identity",
-                    "pin_evidence",
+        revision = current.revision + 1 if current is not None else 0
+        rollback_profile = current.rollback_profile if current is not None else None
+        rollback_digest = (
+            current.rollback_profile_digest if current is not None else None
+        )
+        if current is not None and current.state == "healthy":
+            rollback_profile = current.active_profile
+            rollback_digest = current.active_profile_digest
+        initial = LifecycleState.new(
+            state="idle",
+            target_profile=str(self.profile_path),
+            target_profile_digest=profile_digest(self.profile),
+            inventory_digest=self.inventory.digest,
+            rollback_profile=rollback_profile,
+            rollback_profile_digest=rollback_digest,
+        ).model_copy(update={"revision": revision})
+        self._current = self._persist(initial)
+        try:
+            results = self._run_probe_nodes(plan.preflight)
+            api_evidence = self._probe_api(require_target_model=False)
+            for node_ref, evidence in results.items():
+                roce = next(result for kind, result in evidence if kind == "roce")
+                assert isinstance(roce, RoceProbe)
+                if set(roce.interfaces) != set(
+                    self.inventory.nodes[node_ref].roce_interfaces
+                ):
+                    raise LifecycleError(f"RoCE interface mismatch on {node_ref}")
+            assert self._current is not None
+            preflighted = transition_state(self._current, "preflighted").model_copy(
+                update={
+                    "hold_confirmed": True,
+                    "preflight_expires_at": self.clock()
+                    + timedelta(seconds=self.inventory.preflight_ttl_seconds),
+                    "preflight_evidence": {
+                        **self._evidence_dump(results),
+                        "api": api_evidence,
+                    },
                 }
-                for node_ref, evidence in results.items():
-                    kinds = {kind for kind, _ in evidence}
-                    if kinds != required:
-                        raise LifecycleError(
-                            f"preflight probe set incomplete on {node_ref}"
-                        )
-                    roce = next(
-                        result for kind, result in evidence if kind == "roce"
+            )
+            return self._persist(preflighted)
+        except BaseException as exc:
+            if self._current is not None and self._current.state == "idle":
+                try:
+                    failed = transition_state(self._current, "failed").model_copy(
+                        update={
+                            "failure": self._safe_error(exc),
+                            "hold_preserved": True,
+                        }
                     )
-                    assert isinstance(roce, RoceProbe)
-                    if set(roce.interfaces) != set(
-                        self.inventory.nodes[node_ref].roce_interfaces
-                    ):
-                        raise LifecycleError(f"RoCE interface mismatch on {node_ref}")
-                assert self._current is not None
-                preflighted = transition_state(self._current, "preflighted").model_copy(
-                    update={
-                        "hold_confirmed": True,
-                        "preflight_expires_at": self.clock()
-                        + timedelta(seconds=self.inventory.preflight_ttl_seconds),
-                    }
-                )
-                return self._persist(preflighted)
-            except BaseException as exc:
-                if self._current is not None and self._current.state == "idle":
-                    try:
-                        failed = transition_state(self._current, "failed").model_copy(
-                            update={
-                                "failure": self._safe_error(exc),
-                                "hold_preserved": True,
-                            }
-                        )
-                        self._persist(failed)
-                    except BaseException:
-                        pass
-                self._raise_failure(exc)
+                    self._persist(failed)
+                except BaseException:
+                    pass
+            self._raise_failure(exc)
 
     def _consume_preflight(self) -> LifecycleState:
         self._verify_profile_file()
         current = self.state_store.read()
+        if current is not None:
+            self._current = current
+            self._receipts = list(current.receipts)
         if (
             current is None
             or current.state != "preflighted"
@@ -409,8 +463,6 @@ class Orchestrator:
             raise LifecycleError(
                 "fresh matching profile/inventory preflight receipt is required"
             )
-        self._current = current
-        self._receipts = list(current.receipts)
         return current
 
     def fetch(self, *, execute: bool) -> FetchManifest | None:
@@ -423,7 +475,9 @@ class Orchestrator:
         assert plan.fetch_after is not None
         receipt_id = uuid.uuid4().hex
         with OperationLock(
-            self.inventory.state_directory / "operation.lock", operation_id=receipt_id
+            self.inventory.state_directory / "operation.lock",
+            operation_id=receipt_id,
+            expected_directory_identity=self.inventory.state_directory_identity,
         ):
             mutation_started = False
             try:
@@ -478,12 +532,13 @@ class Orchestrator:
     ) -> None:
         path = self.inventory.artifact_directory / f"{receipt_id}.manifest.json"
         descriptor = os.open(
-            path,
+            path.name,
             os.O_WRONLY
             | os.O_CREAT
             | os.O_EXCL
             | getattr(os, "O_NOFOLLOW", 0),
             0o600,
+            dir_fd=self._artifact_directory_fd,
         )
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
             json.dump(
@@ -502,72 +557,75 @@ class Orchestrator:
             )
             stream.flush()
             os.fsync(stream.fileno())
-        parent = os.open(self.inventory.artifact_directory, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(parent)
-        finally:
-            os.close(parent)
+        artifact_directory_fd = self._artifact_directory_fd
+        if artifact_directory_fd is None:
+            raise LifecycleError("artifact directory handle is closed")
+        os.fsync(artifact_directory_fd)
 
     def activate(self, *, execute: bool) -> LifecycleState:
         """Consume preflight and perform worker-first activation."""
         plan = self._plan(immutable=True)
         if not execute:
             return LifecycleState.new(state="idle")
-        self._consume_preflight()
-        operation_id = self._current.operation_id if self._current else uuid.uuid4().hex
+        operation_id = uuid.uuid4().hex
         with OperationLock(
-            self.inventory.state_directory / "operation.lock", operation_id=operation_id
+            self.inventory.state_directory / "operation.lock",
+            operation_id=operation_id,
+            expected_directory_identity=self.inventory.state_directory_identity,
         ):
+            return self._activate_locked(plan)
+
+    def _activate_locked(self, plan: OperationPlan) -> LifecycleState:
+        try:
+            self._mutation_started = True
             self._consume_preflight()
-            try:
-                assert plan.status is not None
-                assert plan.logs is not None
-                assert plan.stop is not None
-                assert plan.rank_absence is not None
-                assert plan.start_worker is not None
-                assert plan.worker_readiness is not None
-                assert plan.start_leader is not None
-                assert plan.rank_health is not None
-                assert plan.model_identity is not None
-                self._run_probe_nodes(plan.status)
-                self._run_probe_nodes(plan.logs)
-                self._check_hold(plan)
-                self._transition("stopping")
-                self._mutation_started = True
-                self._run_mutation_nodes(plan.stop, label="stop")
-                self._run_probe_nodes(plan.rank_absence)
-                self._check_hold(plan)
-                self._transition("stopped")
-                self._transition("starting_worker")
-                worker = self.profile.launch.rank_0.node_ref
-                self._run_mutation_list(worker, plan.start_worker, label="worker start")
-                self._run_probe_list(worker, plan.worker_readiness)
-                self._check_hold(plan)
-                self._transition("starting_leader")
-                leader = self.profile.launch.rank_1.node_ref
-                self._run_mutation_list(leader, plan.start_leader, label="leader start")
-                self._check_hold(plan)
-                self._transition("verifying")
-                self._poll_health()
-                self._run_probe_nodes(plan.rank_health)
-                self._run_probe_list(
-                    leader,
-                    plan.model_identity,
-                    expected_model_id=self.profile.health.served_model_name,
-                )
-                self._check_hold(plan)
-                assert self._current is not None
-                healthy = transition_state(self._current, "healthy").model_copy(
-                    update={
-                        "active_profile": str(self.profile_path),
-                        "active_profile_digest": profile_digest(self.profile),
-                    }
-                )
-                result = self._persist(healthy)
-                self._write_manifest(result.operation_id, "activate")
-                return result
-            except BaseException as exc:
-                self._raise_failure(exc)
+            assert plan.status is not None
+            assert plan.logs is not None
+            assert plan.stop is not None
+            assert plan.rank_absence is not None
+            assert plan.start_worker is not None
+            assert plan.worker_readiness is not None
+            assert plan.start_leader is not None
+            assert plan.rank_health is not None
+            assert plan.model_identity is not None
+            self._run_probe_nodes(plan.status)
+            self._run_probe_nodes(plan.logs)
+            self._check_hold(plan)
+            self._transition("stopping")
+            self._run_mutation_nodes(plan.stop, label="stop")
+            self._run_probe_nodes(plan.rank_absence)
+            self._check_hold(plan)
+            self._transition("stopped")
+            self._transition("starting_worker")
+            worker = self.profile.launch.rank_0.node_ref
+            self._run_mutation_list(worker, plan.start_worker, label="worker start")
+            self._run_probe_list(worker, plan.worker_readiness)
+            self._check_hold(plan)
+            self._transition("starting_leader")
+            leader = self.profile.launch.rank_1.node_ref
+            self._run_mutation_list(leader, plan.start_leader, label="leader start")
+            self._check_hold(plan)
+            self._transition("verifying")
+            self._poll_health()
+            self._run_probe_nodes(plan.rank_health)
+            self._run_probe_list(
+                leader,
+                plan.model_identity,
+                expected_model_id=self.profile.health.served_model_name,
+            )
+            self._check_hold(plan)
+            assert self._current is not None
+            healthy = transition_state(self._current, "healthy").model_copy(
+                update={
+                    "active_profile": str(self.profile_path),
+                    "active_profile_digest": profile_digest(self.profile),
+                }
+            )
+            result = self._persist(healthy)
+            self._write_manifest(result.operation_id, "activate")
+            return result
+        except BaseException as exc:
+            self._raise_failure(exc)
 
     def _poll_health(self) -> None:
         endpoint = self.profile.health.endpoint
@@ -579,6 +637,8 @@ class Orchestrator:
                 response = self.http_probe.get(
                     url, timeout=self.inventory.command_timeout_seconds
                 )
+                if response.redirected or response.final_url != url:
+                    raise LifecycleError("HTTP redirect or final URL mismatch")
                 if response.status_code != self.profile.health.expected_status:
                     raise LifecycleError("HTTP health status mismatch")
                 body = HealthBody.model_validate_json(response.body)
@@ -603,18 +663,19 @@ class Orchestrator:
         plan = self._plan()
         if not execute:
             return LifecycleState.new(state="idle")
-        self._consume_preflight()
-        operation_id = self._current.operation_id if self._current else uuid.uuid4().hex
+        operation_id = uuid.uuid4().hex
         with OperationLock(
-            self.inventory.state_directory / "operation.lock", operation_id=operation_id
+            self.inventory.state_directory / "operation.lock",
+            operation_id=operation_id,
+            expected_directory_identity=self.inventory.state_directory_identity,
         ):
-            self._consume_preflight()
             try:
+                self._mutation_started = True
+                self._consume_preflight()
                 assert plan.stop is not None
                 assert plan.rank_absence is not None
                 self._check_hold(plan)
                 self._transition("stopping")
-                self._mutation_started = True
                 self._run_mutation_nodes(plan.stop, label="stop")
                 self._run_probe_nodes(plan.rank_absence)
                 self._check_hold(plan)
@@ -646,28 +707,56 @@ class Orchestrator:
         """Resolve an unchanged canonical rollback profile and activate it."""
         if not execute:
             return LifecycleState.new(state="idle")
-        current = self.state_store.read()
-        if current is None or current.rollback_profile is None:
-            raise LifecycleError("no last known healthy rollback target")
-        path = Path(current.rollback_profile)
-        if path.is_symlink() or not path.is_absolute():
-            raise LifecycleError("rollback target path is unsafe")
-        target = profile_loader(path)
-        if target.status == "draft":
-            raise LifecycleError("draft rollback target is forbidden")
-        if current.rollback_profile_digest != profile_digest(target):
-            raise LifecycleError("rollback target changed since it was healthy")
-        rollback = Orchestrator(
-            self.inventory,
-            target,
-            executor=self.executor,
-            http_probe=self.http_probe,
-            profile_ref=path,
-            clock=self.clock,
-            sleeper=self.sleeper,
-        )
-        rollback.preflight()
-        return rollback.activate(execute=True)
+        with OperationLock(
+            self.inventory.state_directory / "operation.lock",
+            operation_id=uuid.uuid4().hex,
+            expected_directory_identity=self.inventory.state_directory_identity,
+        ):
+            source = self.state_store.read()
+            if source is None or source.rollback_profile is None:
+                raise LifecycleError("no last known healthy rollback target")
+            if source.inventory_digest != self.inventory.digest:
+                raise LifecycleError("rollback inventory identity changed")
+            path = Path(source.rollback_profile)
+            if path.is_symlink() or not path.is_absolute():
+                raise LifecycleError("rollback target path is unsafe")
+            target = profile_loader(path)
+            if target.status == "draft":
+                raise LifecycleError("draft rollback target is forbidden")
+            if source.rollback_profile_digest != profile_digest(target):
+                raise LifecycleError("rollback target changed since it was healthy")
+            unchanged = self.state_store.read()
+            source_identity = (
+                source.revision,
+                source.run_id,
+                source.active_profile,
+                source.active_profile_digest,
+                source.rollback_profile,
+                source.rollback_profile_digest,
+                source.inventory_digest,
+            )
+            if unchanged is None or (
+                unchanged.revision,
+                unchanged.run_id,
+                unchanged.active_profile,
+                unchanged.active_profile_digest,
+                unchanged.rollback_profile,
+                unchanged.rollback_profile_digest,
+                unchanged.inventory_digest,
+            ) != source_identity:
+                raise LifecycleError("rollback source state changed during resolution")
+            rollback = Orchestrator(
+                self.inventory,
+                target,
+                executor=self.executor,
+                http_probe=self.http_probe,
+                profile_ref=path,
+                clock=self.clock,
+                sleeper=self.sleeper,
+            )
+            rollback._preflight_locked()
+            plan = rollback._plan(immutable=True)
+            return rollback._activate_locked(plan)
 
 
 def ordered_plan(profile: Profile, action: str) -> tuple[str, ...]:
@@ -710,9 +799,14 @@ def ordered_plan(profile: Profile, action: str) -> tuple[str, ...]:
     elif action in ("stop", "activate"):
         assert plan.hold and plan.stop and plan.rank_absence
         lines.append("gate: fresh matching profile/inventory preflight receipt")
-        lines.extend(probe_nodes(plan.hold, "fresh-hold"))
+        if action == "activate":
+            assert plan.status and plan.logs
+            lines.extend(probe_nodes(plan.status, "capture-status"))
+            lines.extend(probe_nodes(plan.logs, "capture-logs"))
+        lines.extend(probe_nodes(plan.hold, "hold-check"))
         lines.extend(mutation_nodes(plan.stop, "stop"))
         lines.extend(probe_nodes(plan.rank_absence, "rank-absence"))
+        lines.extend(probe_nodes(plan.hold, "hold-check"))
         if action == "activate":
             assert plan.start_worker and plan.worker_readiness
             assert plan.start_leader and plan.rank_health and plan.model_identity
@@ -720,10 +814,13 @@ def ordered_plan(profile: Profile, action: str) -> tuple[str, ...]:
             leader = profile.launch.rank_1.node_ref
             lines.extend(render_mutation(worker, plan.start_worker, "start-worker"))
             lines.extend(render_probe(worker, plan.worker_readiness, "worker-ready"))
+            lines.extend(probe_nodes(plan.hold, "hold-check"))
             lines.extend(render_mutation(leader, plan.start_leader, "start-leader"))
+            lines.extend(probe_nodes(plan.hold, "hold-check"))
             lines.append("gate: bounded exact HTTP status/model health polling")
             lines.extend(probe_nodes(plan.rank_health, "rank-health"))
             lines.extend(render_probe(leader, plan.model_identity, "model-identity"))
+            lines.extend(probe_nodes(plan.hold, "hold-check"))
     else:
         raise LifecycleError(f"unsupported dry-run action: {action}")
     return tuple(lines)

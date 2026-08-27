@@ -25,8 +25,10 @@ type ReadOnlyPhase = Literal["preflight", "status", "logs"]
 type MutationKind = Literal["fetch", "stop", "start_worker", "start_leader"]
 
 _PROBE_EXECUTABLE = "/opt/drflex/libexec/lab-probe"
-_SAFE_VALUE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]*$")
 _FORBIDDEN_TOKEN = re.compile(r"[\x00-\x1f\x7f]|(?:\$\(|`|[;&|<>])")
+_INTERFACE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
+_REVISION = re.compile(r"^[0-9a-f]{40}$")
+_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 _PHASE_KINDS: dict[ReadOnlyPhase, frozenset[ProbeKind]] = {
     "preflight": frozenset(
         (
@@ -103,15 +105,41 @@ class ProbeCommand(_StrictModel):
             self.kind,
         ):
             raise ValueError("read-only probe argv violates its executable/flag contract")
-        extras = self.argv[3:]
-        if len(extras) % 2:
-            raise ValueError("read-only probe flags require values")
-        for flag, value in zip(extras[::2], extras[1::2], strict=True):
-            if flag not in ("--node", "--interface", "--path"):
-                raise ValueError("read-only probe flag is not on the allowlist")
-            if not _SAFE_VALUE.fullmatch(value) or _FORBIDDEN_TOKEN.search(value):
-                raise ValueError("forbidden read-only probe value")
+        if len(self.argv) < 5 or self.argv[3] != "--node":
+            raise ValueError("probe contract requires exactly one --node")
+        node = self.argv[4]
+        if node not in ("node-0", "node-1"):
+            raise ValueError("probe node must be node-0 or node-1")
+        extras = self.argv[5:]
+        if self.kind == "roce":
+            if len(extras) < 2 or len(extras) % 2:
+                raise ValueError("RoCE contract requires interface flags")
+            for flag, value in zip(extras[::2], extras[1::2], strict=True):
+                if flag != "--interface" or not _INTERFACE.fullmatch(value):
+                    raise ValueError("invalid RoCE interface contract")
+        elif self.kind == "logs":
+            if len(extras) != 2 or extras[0] != "--lines":
+                raise ValueError("logs contract requires one --lines value")
+            if not extras[1].isdigit() or not 1 <= int(extras[1]) <= 1000:
+                raise ValueError("logs lines must be between 1 and 1000")
+        elif self.kind == "pin_evidence":
+            if (
+                len(extras) != 4
+                or extras[0] != "--revision"
+                or not _REVISION.fullmatch(extras[1])
+                or extras[2] != "--image-digest"
+                or not _DIGEST.fullmatch(extras[3])
+            ):
+                raise ValueError("pin evidence contract requires immutable IDs")
+        elif extras:
+            raise ValueError(f"{self.kind} probe contract accepts no extra flags")
+        if any(_FORBIDDEN_TOKEN.search(token) for token in self.argv):
+            raise ValueError("forbidden read-only probe token")
         return self
+
+    @property
+    def node_ref(self) -> str:
+        return self.argv[4]
 
 
 class MutationCommand(_StrictModel):
@@ -139,7 +167,27 @@ class MutationCommand(_StrictModel):
                 or _FORBIDDEN_TOKEN.search(token)
             ):
                 raise ValueError("forbidden mutation shell or token")
+        if len(self.argv) < 3 or self.argv[1] != "--node":
+            raise ValueError("mutation contract requires --node")
+        if self.argv[2] not in ("node-0", "node-1"):
+            raise ValueError("mutation node must be node-0 or node-1")
+        extras = self.argv[3:]
+        if self.kind == "fetch":
+            if (
+                len(extras) != 4
+                or extras[0] != "--revision"
+                or not _REVISION.fullmatch(extras[1])
+                or extras[2] != "--image-digest"
+                or not _DIGEST.fullmatch(extras[3])
+            ):
+                raise ValueError("fetch contract requires immutable IDs")
+        elif extras:
+            raise ValueError(f"{self.kind} mutation contract accepts no extra flags")
         return self
+
+    @property
+    def node_ref(self) -> str:
+        return self.argv[2]
 
 
 class ArchitectureProbe(_StrictEvidence):

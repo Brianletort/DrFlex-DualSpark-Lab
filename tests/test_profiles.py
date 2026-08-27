@@ -18,11 +18,27 @@ RECEIPT_YAML = """rollback_receipt:
     model_id: deepseek-v4-flash-0731"""
 
 
-def _probe(kind: str, phase: str = "preflight") -> dict[str, object]:
+def _probe(
+    kind: str, phase: str = "preflight", node: str = "node-0"
+) -> dict[str, object]:
+    argv = ["/opt/drflex/libexec/lab-probe", "--kind", kind, "--node", node]
+    if kind == "roce":
+        argv.extend(["--interface", "net0" if node == "node-0" else "net1"])
+    elif kind == "logs":
+        argv.extend(["--lines", "100"])
+    elif kind == "pin_evidence":
+        argv.extend(
+            [
+                "--revision",
+                "9e165c30e2704aec5d9d593cce3eebd58bbef1cb",
+                "--image-digest",
+                "sha256:a83948492cf13df455170fb42885f5ef4db54fefe0feff0f841ecbff464ac9d8",
+            ]
+        )
     return {
         "kind": kind,
         "phase": phase,
-        "argv": ["/opt/drflex/libexec/lab-probe", "--kind", kind],
+        "argv": argv,
     }
 
 
@@ -38,73 +54,106 @@ def qualified_source() -> str:
         "model_id": "deepseek-v4-flash-0731",
     }
     raw["rollback_target"] = "rollback-target.yaml"
-    preflight = [
-        _probe(kind)
-        for kind in (
-            "architecture",
-            "roce",
-            "disk",
-            "memory",
-            "hold",
-            "rank_presence",
-            "model_identity",
-            "pin_evidence",
-        )
-    ]
-    node_preflight = {"node-0": preflight, "node-1": preflight}
-    status = {
-        node: [_probe("hold", "status"), _probe("rank_presence", "status")]
+    node_preflight = {
+        node: [
+            _probe(kind, node=node)
+            for kind in (
+                "architecture",
+                "roce",
+                "disk",
+                "memory",
+                "hold",
+                "rank_presence",
+                "model_identity",
+                "pin_evidence",
+            )
+        ]
         for node in ("node-0", "node-1")
     }
-    pin = {node: [_probe("pin_evidence")] for node in ("node-0", "node-1")}
+    status = {
+        node: [
+            _probe("hold", "status", node),
+            _probe("rank_presence", "status", node),
+            _probe("rank_health", "status", node),
+            _probe("model_identity", "status", node),
+        ]
+        for node in ("node-0", "node-1")
+    }
+    pin = {
+        node: [_probe("pin_evidence", node=node)]
+        for node in ("node-0", "node-1")
+    }
     raw["operations"] = {
         "preflight": node_preflight,
         "status": status,
         "logs": {
-            node: [_probe("logs", "logs")] for node in ("node-0", "node-1")
+            node: [_probe("logs", "logs", node)]
+            for node in ("node-0", "node-1")
         },
         "fetch_before": pin,
         "fetch": {
             node: [
                 {
                     "kind": "fetch",
-                    "argv": ["/opt/drflex/libexec/fetch-model"],
+                    "argv": [
+                        "/opt/drflex/libexec/fetch-model",
+                        "--node",
+                        node,
+                        "--revision",
+                        "9e165c30e2704aec5d9d593cce3eebd58bbef1cb",
+                        "--image-digest",
+                        "sha256:a83948492cf13df455170fb42885f5ef4db54fefe0feff0f841ecbff464ac9d8",
+                    ],
                 }
             ]
             for node in ("node-0", "node-1")
         },
         "fetch_after": pin,
         "hold": {
-            node: [_probe("hold", "status")] for node in ("node-0", "node-1")
+            node: [_probe("hold", "status", node)]
+            for node in ("node-0", "node-1")
         },
         "stop": {
             node: [
-                {"kind": "stop", "argv": ["/opt/drflex/libexec/stop-rank"]}
+                {
+                    "kind": "stop",
+                    "argv": ["/opt/drflex/libexec/stop-rank", "--node", node],
+                }
             ]
             for node in ("node-0", "node-1")
         },
         "rank_absence": {
-            node: [_probe("rank_absence", "status")]
+            node: [_probe("rank_absence", "status", node)]
             for node in ("node-0", "node-1")
         },
         "start_worker": [
             {
                 "kind": "start_worker",
-                "argv": ["/opt/drflex/libexec/start-worker"],
+                "argv": [
+                    "/opt/drflex/libexec/start-worker",
+                    "--node",
+                    "node-0",
+                ],
             }
         ],
-        "worker_readiness": [_probe("worker_readiness", "status")],
+        "worker_readiness": [
+            _probe("worker_readiness", "status", "node-0")
+        ],
         "start_leader": [
             {
                 "kind": "start_leader",
-                "argv": ["/opt/drflex/libexec/start-leader"],
+                "argv": [
+                    "/opt/drflex/libexec/start-leader",
+                    "--node",
+                    "node-1",
+                ],
             }
         ],
         "rank_health": {
-            node: [_probe("rank_health", "status")]
+            node: [_probe("rank_health", "status", node)]
             for node in ("node-0", "node-1")
         },
-        "model_identity": [_probe("model_identity", "status")],
+        "model_identity": [_probe("model_identity", "status", "node-1")],
         "rollback_profile": "rollback-target.yaml",
     }
     return yaml.safe_dump(raw, sort_keys=False)

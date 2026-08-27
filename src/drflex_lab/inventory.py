@@ -1,6 +1,7 @@
 """Strict loading of local, gitignored orchestration inventory."""
 
 import hashlib
+import json
 import os
 import re
 import stat
@@ -12,6 +13,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 NodeRef = Literal["node-0", "node-1"]
+_NODE_REFS: tuple[NodeRef, NodeRef] = ("node-0", "node-1")
 _SAFE_TARGET = re.compile(
     r"^(?:[A-Za-z0-9][A-Za-z0-9._-]*@)?[A-Za-z0-9][A-Za-z0-9._:-]*$"
 )
@@ -121,11 +123,14 @@ class Inventory(_StrictModel):
     ssh_executable: str
     sensitive_values: tuple[str, ...]
     digest: str
+    state_directory_identity: tuple[int, int]
+    artifact_directory_identity: tuple[int, int]
 
 
 class InventoryLayout(_StrictModel):
     state_directory: Path
     allowed_profile_root: Path
+    state_directory_identity: tuple[int, int] | None = None
 
 
 def _xdg_path(environment: Mapping[str, str], variable: str, fallback: str) -> Path:
@@ -174,7 +179,7 @@ def _read_private_file(path: Path) -> bytes:
         os.close(descriptor)
 
 
-def _ensure_private_directory(path: Path, label: str) -> None:
+def _ensure_private_directory(path: Path, label: str) -> tuple[int, int]:
     for parent in (path, *path.parents):
         if parent.exists() and parent.is_symlink():
             raise InventoryError(f"{label} directory must not contain symlinks")
@@ -193,6 +198,7 @@ def _ensure_private_directory(path: Path, label: str) -> None:
             raise InventoryError(f"{label} directory owner/type is unsafe")
         if mode & 0o077 or mode & 0o700 != 0o700:
             raise InventoryError(f"{label} directory mode must be 0700 or stricter")
+        return metadata.st_dev, metadata.st_ino
     finally:
         os.close(descriptor)
 
@@ -231,6 +237,7 @@ def load_inventory(path: Path, environment: Mapping[str, str] | None = None) -> 
     artifact_directory = source.artifact_directory or _xdg_path(
         env, "XDG_DATA_HOME", ".local/share"
     )
+    directory_identities: dict[str, tuple[int, int]] = {}
     for resolved_path, label in (
         (state_directory, "state"),
         (artifact_directory, "artifact"),
@@ -238,7 +245,7 @@ def load_inventory(path: Path, environment: Mapping[str, str] | None = None) -> 
         normalized = Path(os.path.normpath(resolved_path))
         if not resolved_path.is_absolute() or normalized != resolved_path:
             raise InventoryError(f"{label} directory must be absolute and normalized")
-        _ensure_private_directory(resolved_path, label)
+        directory_identities[label] = _ensure_private_directory(resolved_path, label)
     try:
         profile_root = source.allowed_profile_root
         profile_metadata = profile_root.lstat()
@@ -246,10 +253,25 @@ def load_inventory(path: Path, environment: Mapping[str, str] | None = None) -> 
             stat.S_ISLNK(profile_metadata.st_mode)
             or not stat.S_ISDIR(profile_metadata.st_mode)
             or profile_metadata.st_uid != os.getuid()
+            or stat.S_IMODE(profile_metadata.st_mode) & 0o022
         ):
             raise InventoryError("allowed profile root owner/type is unsafe")
     except OSError as exc:
         raise InventoryError("allowed profile root must be an existing directory") from exc
+    identity_payload = {
+        "normalized_inventory": source.model_dump(mode="json"),
+        "resolved_nodes": {
+            node_ref: {
+                "target": resolved_nodes[node_ref].ssh_target,
+                "interfaces": list(resolved_nodes[node_ref].roce_interfaces),
+            }
+            for node_ref in _NODE_REFS
+        },
+        "api_base_url": api_base_url,
+    }
+    identity_digest = hashlib.sha256(
+        json.dumps(identity_payload, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
     return Inventory(
         nodes=resolved_nodes,
         connection_timeout_seconds=source.connection_timeout_seconds,
@@ -264,7 +286,9 @@ def load_inventory(path: Path, environment: Mapping[str, str] | None = None) -> 
         allowed_profile_root=source.allowed_profile_root,
         ssh_executable=source.ssh_executable,
         sensitive_values=tuple(sensitive),
-        digest=hashlib.sha256(contents).hexdigest(),
+        digest=identity_digest,
+        state_directory_identity=directory_identities["state"],
+        artifact_directory_identity=directory_identities["artifact"],
     )
 
 
@@ -286,6 +310,17 @@ def load_inventory_layout(
     state_directory = source.state_directory or _xdg_path(
         env, "XDG_STATE_HOME", ".local/state"
     )
+    normalized = Path(os.path.normpath(state_directory))
+    if (
+        not state_directory.is_absolute()
+        or normalized != state_directory
+        or ".." in state_directory.parts
+    ):
+        raise InventoryError("state directory must be absolute and normalized")
+    for parent in (state_directory, *state_directory.parents):
+        if parent.exists() and parent.is_symlink():
+            raise InventoryError("state directory must not contain symlinks")
+    state_identity: tuple[int, int] | None = None
     if state_directory.exists():
         metadata = state_directory.lstat()
         if (
@@ -295,7 +330,9 @@ def load_inventory_layout(
             or stat.S_IMODE(metadata.st_mode) & 0o077
         ):
             raise InventoryError("state directory owner/type/mode is unsafe")
+        state_identity = (metadata.st_dev, metadata.st_ino)
     return InventoryLayout(
         state_directory=state_directory,
         allowed_profile_root=source.allowed_profile_root,
+        state_directory_identity=state_identity,
     )

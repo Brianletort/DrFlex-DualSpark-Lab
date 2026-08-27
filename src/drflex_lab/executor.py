@@ -4,12 +4,14 @@ import hashlib
 import os
 import selectors
 import shlex
+import signal
+import stat
 import subprocess
 import time
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Protocol
+from typing import IO, Protocol, cast
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -87,6 +89,7 @@ class SubprocessExecutor:
         output_limit: int = 64 * 1024,
         sensitive_values: tuple[str, ...] = (),
         artifact_directory: Path | None = None,
+        artifact_directory_identity: tuple[int, int] | None = None,
     ) -> None:
         self.ssh_executable = ssh_executable
         self.connect_timeout = connect_timeout
@@ -101,6 +104,30 @@ class SubprocessExecutor:
             sorted((value for value in expanded if value), key=len, reverse=True)
         )
         self.artifact_directory = artifact_directory
+        self._artifact_directory_fd: int | None = None
+        if artifact_directory is not None:
+            artifact_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            descriptor = os.open(
+                artifact_directory,
+                os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0),
+            )
+            metadata = os.fstat(descriptor)
+            identity = (metadata.st_dev, metadata.st_ino)
+            if (
+                not stat.S_ISDIR(metadata.st_mode)
+                or metadata.st_uid != os.getuid()
+                or stat.S_IMODE(metadata.st_mode) & 0o077
+                or artifact_directory_identity is not None
+                and identity != artifact_directory_identity
+            ):
+                os.close(descriptor)
+                raise ExecutionError("artifact directory identity/owner/mode changed")
+            self._artifact_directory_fd = descriptor
+
+    def __del__(self) -> None:
+        if self._artifact_directory_fd is not None:
+            os.close(self._artifact_directory_fd)
+            self._artifact_directory_fd = None
 
     def _redact(self, value: str) -> str:
         for sensitive in sorted(self.sensitive_values, key=len, reverse=True):
@@ -117,35 +144,45 @@ class SubprocessExecutor:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             bufsize=0,
+            start_new_session=True,
         )
         if process.stdout is None or process.stderr is None:
             process.kill()
             raise ExecutionError("subprocess pipes were not created")
         selector = selectors.DefaultSelector()
-        selector.register(process.stdout, selectors.EVENT_READ, "stdout")
-        selector.register(process.stderr, selectors.EVENT_READ, "stderr")
+        for stream, name in ((process.stdout, "stdout"), (process.stderr, "stderr")):
+            os.set_blocking(stream.fileno(), False)
+            selector.register(stream, selectors.EVENT_READ, name)
         retained = {"stdout": bytearray(), "stderr": bytearray()}
         truncated_streams: set[str] = set()
-        deadline = time.monotonic() + self.command_timeout
+        command_deadline = time.monotonic() + self.command_timeout
+        drain_deadline: float | None = None
         timed_out = False
-        terminated_at: float | None = None
+        terminate_deadline: float | None = None
         while selector.get_map():
             now = time.monotonic()
-            if not timed_out and now >= deadline:
+            return_code = process.poll()
+            if return_code is not None and drain_deadline is None:
+                drain_deadline = now + 0.2
+            if return_code is None and not timed_out and now >= command_deadline:
                 timed_out = True
-                process.terminate()
-                terminated_at = now
-            elif (
-                timed_out
-                and terminated_at is not None
-                and process.poll() is None
-                and now - terminated_at >= 0.2
-            ):
-                process.kill()
-                terminated_at = None
+                self._signal_process_group(process.pid, signal.SIGTERM)
+                terminate_deadline = now + 0.2
+            elif timed_out and terminate_deadline is not None and now >= terminate_deadline:
+                self._signal_process_group(process.pid, signal.SIGKILL)
+                terminate_deadline = None
+            if drain_deadline is not None and now >= drain_deadline:
+                self._signal_process_group(process.pid, signal.SIGKILL)
+                truncated_streams.update(
+                    key.data for key in selector.get_map().values()
+                )
+                break
             events = selector.select(0.02)
             for key, _ in events:
-                chunk = os.read(key.fd, 64 * 1024)
+                try:
+                    chunk = os.read(key.fd, 64 * 1024)
+                except BlockingIOError:
+                    continue
                 if not chunk:
                     selector.unregister(key.fileobj)
                     continue
@@ -155,12 +192,17 @@ class SubprocessExecutor:
                     retained[stream_name].extend(chunk[:remaining])
                 if len(chunk) > max(remaining, 0):
                     truncated_streams.add(stream_name)
-            if process.poll() is not None and not events:
-                for key in list(selector.get_map().values()):
-                    chunk = os.read(key.fd, 64 * 1024)
-                    if not chunk:
-                        selector.unregister(key.fileobj)
-        process.wait()
+        for key in list(selector.get_map().values()):
+            selector.unregister(key.fileobj)
+            cast(IO[bytes], key.fileobj).close()
+        selector.close()
+        if process.poll() is None:
+            self._signal_process_group(process.pid, signal.SIGKILL)
+        try:
+            process.wait(timeout=0.2)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=0.2)
         exit_code = None if timed_out else process.returncode
         marker = b"\n[TRUNCATED]\n"
         stdout_bytes = bytes(retained["stdout"])
@@ -169,8 +211,8 @@ class SubprocessExecutor:
             stdout_bytes += marker
         if "stderr" in truncated_streams:
             stderr_bytes += marker
-        stdout = stdout_bytes.decode("utf-8")
-        stderr = stderr_bytes.decode("utf-8")
+        stdout = stdout_bytes.decode("utf-8", errors="replace")
+        stderr = stderr_bytes.decode("utf-8", errors="replace")
         ended_at = datetime.now(UTC)
         stdout = self._redact(stdout)
         stderr = self._redact(stderr)
@@ -191,29 +233,33 @@ class SubprocessExecutor:
             truncated=truncated,
         )
 
+    @staticmethod
+    def _signal_process_group(pid: int, signal_number: int) -> None:
+        try:
+            os.killpg(pid, signal_number)
+        except ProcessLookupError:
+            pass
+
     def _write_output(self, output: str, stream_name: str) -> Path | None:
         if self.artifact_directory is None:
             return None
-        self.artifact_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if self._artifact_directory_fd is None:
+            raise ExecutionError("artifact directory is not safely open")
         artifact_id = f"{uuid.uuid4().hex}.{stream_name}.txt"
-        path = self.artifact_directory / artifact_id
         descriptor = os.open(
-            path,
+            artifact_id,
             os.O_WRONLY
             | os.O_CREAT
             | os.O_EXCL
             | getattr(os, "O_NOFOLLOW", 0),
             0o600,
+            dir_fd=self._artifact_directory_fd,
         )
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
             stream.write(output)
             stream.flush()
             os.fsync(stream.fileno())
-        directory_fd = os.open(self.artifact_directory, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
+        os.fsync(self._artifact_directory_fd)
         return Path(artifact_id)
 
     def run_local(self, request: CommandRequest) -> CommandReceipt:

@@ -80,8 +80,12 @@ read-only phases are rejected.
 Every probe emits exactly one JSON object line. Unknown keys, extra lines,
 wrong types, false gates, mismatched pins, and wrong model IDs fail. Preflight
 proves architecture, configured interfaces, positive disk/memory capacity,
-hold, rank presence, model identity, and exact pins. Its receipt is bound to
-the profile and inventory digests and expires after the configured short TTL.
+hold, rank presence, current model identity, exact pins, and direct
+non-redirected API reachability at the configured origin/path/status. It does
+not require the target model before activation. Parsed evidence is retained in
+state. Its receipt is bound to the profile and to an inventory digest covering
+normalized inventory plus resolved targets, API URL, interfaces, and
+operational settings, and expires after the configured short TTL.
 Activation consumes that state through legal transitions, rechecks hold under
 the stable exclusive lock before mutation and after material phases, proves
 both ranks absent, starts and verifies worker before leader, then polls the
@@ -90,9 +94,12 @@ alone can never record healthy.
 
 State, fetch manifests, and receipt metadata are stored atomically. Receipt
 references are relative opaque IDs; command output is chunk-drained with fixed
-retention and deterministic truncation markers. Configured targets, separately
-parsed SSH users/hosts, and API values are redacted. `status` and `logs` are
-lock-free read-only operations:
+retention and deterministic truncation markers. The executor uses nonblocking
+pipes, process groups, monotonic command/drain deadlines, and group
+terminate/kill escalation. State, lock, output, and manifest operations use
+stable private directory descriptors and descriptor-relative no-follow opens.
+Configured targets, separately parsed SSH users/hosts, and API values are
+redacted. `status` and `logs` are lock-free read-only operations:
 
 ```text
 labctl status PROFILE --inventory inventory.yaml
@@ -112,3 +119,16 @@ Then run preflight and review a new dry-run. Escalate any partial stop or
 one-rank condition; the CLI never claims success for either. Rollback dry-run
 reads state and the canonical target without resolving connection environment,
 and refuses missing, symlinked, drifted, draft, or changed targets.
+
+Operation-plan fields are context-bound: each field has an exact ordered set of
+probe or mutation kinds, each node-scoped command must name the matching
+`node-0` or `node-1`, and duplicates/swaps are rejected. Probe flags are
+kind-specific; interfaces are safe identifiers and log counts are bounded.
+Fetch pin probes and mutation commands must carry the profile's exact immutable
+revision and image digest.
+
+Executed activation/stop failures invalidate preflight and persist `failed`
+even when failure occurs during status, log, or fresh-hold checks before the
+first mutation. Rollback acquires the same operation lock before reading source
+state and holds it through target resolution, preflight, and activation while
+checking that source revision/run/profile identity did not race.

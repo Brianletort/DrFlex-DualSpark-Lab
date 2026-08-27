@@ -209,7 +209,10 @@ def rollback(
     if not execute:
         try:
             layout = load_inventory_layout(inventory, os.environ)
-            state = StateStore(layout.state_directory).read()
+            state = StateStore(
+                layout.state_directory,
+                expected_identity=layout.state_directory_identity,
+            ).read()
             if state is None or state.rollback_profile is None:
                 raise LifecycleError("no rollback state or target")
             target_path = Path(state.rollback_profile)
@@ -236,7 +239,10 @@ def rollback(
         return
     try:
         loaded_inventory = load_inventory(inventory, os.environ)
-        state = StateStore(loaded_inventory.state_directory).read()
+        state = StateStore(
+            loaded_inventory.state_directory,
+            expected_identity=loaded_inventory.state_directory_identity,
+        ).read()
         if state is None or state.rollback_profile is None:
             raise LifecycleError("no last known healthy rollback target")
         active_profile = validate_profile(Path(state.rollback_profile))
@@ -266,10 +272,14 @@ def recover(
         )
     try:
         layout = load_inventory_layout(inventory, os.environ)
-        store = StateStore(layout.state_directory)
+        store = StateStore(
+            layout.state_directory,
+            expected_identity=layout.state_directory_identity,
+        )
         with OperationLock(
             layout.state_directory / "operation.lock",
             operation_id="operator-recovery",
+            expected_directory_identity=layout.state_directory_identity,
         ):
             state = store.recover("unknown rank state explicitly acknowledged")
     except (InventoryError, StateError) as exc:
