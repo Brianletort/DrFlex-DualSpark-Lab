@@ -1,3 +1,4 @@
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -40,6 +41,22 @@ rollback_target: null
         validate_profile(path)
 
 
+@pytest.mark.parametrize("mutable_field", ["model", "runtime"])
+def test_qualified_profile_rejects_mutable_revisions(tmp_path: Path, mutable_field: str) -> None:
+    path = tmp_path / "mutable.yaml"
+    source = (PROFILE_DIR / "ds4-flash-0731.yaml").read_text()
+    source = source.replace("status: draft", "status: qualified")
+    source = source.replace("image_digest: UNRESOLVED", f"image_digest: sha256:{'a' * 64}")
+    source = source.replace("runtime_revision: UNRESOLVED", "runtime_revision: v1")
+    if mutable_field == "model":
+        source = source.replace("revision: UNRESOLVED", "revision: v1", 1)
+    else:
+        source = source.replace("revision: UNRESOLVED", f"revision: {'a' * 40}", 1)
+    path.write_text(source)
+    with pytest.raises(ProfileError, match="immutable"):
+        validate_profile(path)
+
+
 @pytest.mark.parametrize("value", ["sha256:short", "not-a-revision"])
 def test_rejects_malformed_revision(tmp_path: Path, value: str) -> None:
     path = tmp_path / "bad.yaml"
@@ -53,7 +70,7 @@ model:
 runtime:
   engine: sglang
   image: example/image
-  image_digest: sha256:{'a' * 64}
+  image_digest: sha256:{"a" * 64}
   runtime_revision: v1
 serving: {{tensor_parallel: 2, max_context: 4096, concurrency: 1, kv_dtype: auto, eager: false}}
 launch:
@@ -92,6 +109,23 @@ def test_render_is_deterministic_and_redacts_environment() -> None:
     assert "ssh " not in first
     assert "REDACTED" in first
     assert "node-0" in first
+
+
+def test_render_escapes_hostile_strings() -> None:
+    profile = load_profile(PROFILE_DIR / "ds4-flash-0731.yaml")
+    profile.model.name = "name\n$(touch /tmp/pwned); 'quoted'"
+    profile.model.repository = "repo with spaces/$(echo bad)"
+    profile.runtime.engine = "engine; echo bad"
+    profile.launch.rank_0.command_env = {"BAD KEY;$(echo bad)\n": "secret"}
+    rendered = render_profile(profile)
+    assert "name\\n" in rendered
+    assert "\n$(touch" not in rendered
+    assert "\nengine; echo" not in rendered
+    assert "secret" not in rendered
+    syntax = subprocess.run(
+        ["bash", "-n"], input=rendered, text=True, capture_output=True, check=False
+    )
+    assert syntax.returncode == 0, syntax.stderr
 
 
 @pytest.mark.parametrize(

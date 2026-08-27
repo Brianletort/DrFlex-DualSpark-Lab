@@ -15,6 +15,7 @@ class ProfileError(ValueError):
 Revision = str
 _REVISION = re.compile(r"^(?:UNRESOLVED|[0-9a-f]{40}|v\d[\w.-]*)$")
 _DIGEST = re.compile(r"^(?:UNRESOLVED|sha256:[0-9a-f]{64})$")
+_IMMUTABLE_REVISION = re.compile(r"^[0-9a-f]{40}$")
 
 
 class StrictModel(BaseModel):
@@ -105,6 +106,17 @@ class Profile(StrictModel):
             if unresolved:
                 details = ", ".join(unresolved)
                 raise ValueError(f"unresolved pins prevent {self.status} profile: {details}")
+            mutable = [
+                label
+                for label, value in (
+                    ("model revision", self.model.revision),
+                    ("runtime revision", self.runtime.runtime_revision),
+                )
+                if not _IMMUTABLE_REVISION.fullmatch(value)
+            ]
+            if mutable:
+                details = ", ".join(mutable)
+                raise ValueError(f"immutable pins required for {self.status} profile: {details}")
         return self
 
 

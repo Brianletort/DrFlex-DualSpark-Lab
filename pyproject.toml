@@ -17,7 +17,9 @@ labctl = "drflex_lab.cli:main"
 
 [dependency-groups]
 dev = [
+  "detect-secrets>=1.5,<2",
   "mypy>=1.15,<2",
+  "pip-licenses>=5.0,<6",
   "pytest>=8.3,<9",
   "ruff>=0.11,<1",
   "types-PyYAML>=6.0,<7",

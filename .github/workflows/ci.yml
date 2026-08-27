@@ -31,7 +31,24 @@ jobs:
           python-version: "3.12"
       - name: Scan repository for secrets
         run: |
-          python -m pip install --disable-pip-version-check detect-secrets pip-licenses
-          detect-secrets scan --all-files --exclude-files '(^|/)(.git|.venv)/' > /tmp/secrets.json
+          python -m pip install --disable-pip-version-check uv==0.8.3
+          uv sync --locked --all-groups
+          git ls-files -z -- ':!tests/**' ':!.env.example' \
+            | xargs -0 uv run detect-secrets scan --force-use-all-plugins \
+            > /tmp/secrets.json
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          findings = {
+              path: secrets
+              for path, secrets in json.loads(Path("/tmp/secrets.json").read_text()).get("results", {}).items()
+              if secrets
+          }
+          if findings:
+              raise SystemExit(f"Potential secrets found in tracked files: {findings}")
+          PY
       - name: Review dependency licenses
-        run: python -m pip_licenses --format=markdown
+        run: |
+          uv run pip-licenses --from=mixed \
+            --allow-only="Apache Software License;Apache-2.0;MIT;MIT License;BSD-2-Clause;BSD-3-Clause;Apache-2.0 OR BSD-2-Clause;ISC License (ISCL);PSF-2.0;Mozilla Public License 2.0 (MPL 2.0)" \
+            --format=markdown

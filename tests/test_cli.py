@@ -1,3 +1,4 @@
+import subprocess
 from pathlib import Path
 
 from typer.testing import CliRunner
@@ -14,3 +15,7 @@ def test_validate_and_render_commands(tmp_path: Path) -> None:
     rendered = CliRunner().invoke(app, ["profile", "render", str(profile)])
     assert rendered.exit_code == 0
     assert "rank-0" in rendered.stdout
+    syntax = subprocess.run(
+        ["bash", "-n"], input=rendered.stdout, text=True, capture_output=True, check=False
+    )
+    assert syntax.returncode == 0, syntax.stderr
