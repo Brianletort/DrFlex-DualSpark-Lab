@@ -14,6 +14,7 @@ import yaml
 from pydantic import ValidationError
 from typer.testing import CliRunner
 
+import drflex_lab.cli as cli_module
 from drflex_lab.cli import app
 from drflex_lab.executor import CommandRequest, SubprocessExecutor
 from drflex_lab.inventory import load_inventory
@@ -733,6 +734,160 @@ def test_exact_activation_and_stop_plans_render_every_runtime_phase() -> None:
     assert "rank-absence" in stopping
 
 
+def _dry_trace(profile: Profile, action: str) -> list[str]:
+    trace: list[str] = []
+    for line in ordered_plan(profile, action):
+        if "fingerprint=" in line:
+            trace.append(f"command:{line.rsplit('fingerprint=', 1)[1]}")
+        elif "preflight HTTP" in line:
+            trace.append("http:preflight")
+        elif "HTTP status/model health" in line:
+            trace.append("http:health")
+    return trace
+
+
+def _receipt_trace(state: LifecycleState) -> list[str]:
+    trace: list[str] = []
+    for receipt in state.receipts:
+        fingerprint = receipt.get("argv_fingerprint")
+        if isinstance(fingerprint, str):
+            trace.append(f"command:{fingerprint}")
+        elif receipt.get("kind") == "http_preflight":
+            trace.append("http:preflight")
+        elif receipt.get("kind") == "http_health":
+            trace.append("http:health")
+    return trace
+
+
+@pytest.mark.parametrize("action", ["activate", "stop", "rollback"])
+def test_dry_run_trace_matches_automatic_execute_trace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+) -> None:
+    runner = orchestrator(tmp_path, monkeypatch)
+    expected = _dry_trace(runner.profile, action)
+    if action == "rollback":
+        runner.state_store.write(
+            LifecycleState.new(
+                state="healthy",
+                active_profile=str(runner.profile_path),
+                active_profile_digest=profile_digest(runner.profile),
+                rollback_profile=str(runner.profile_path),
+                rollback_profile_digest=profile_digest(runner.profile),
+                inventory_digest=runner.inventory.digest,
+            )
+        )
+        result = runner.rollback(
+            execute=True,
+            profile_loader=lambda _: runner.profile,
+        )
+    else:
+        runner.preflight()
+        result = (
+            runner.activate(execute=True)
+            if action == "activate"
+            else runner.stop(execute=True)
+        )
+    assert _receipt_trace(result) == expected
+
+
+def test_activation_manifest_failure_never_persists_healthy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = orchestrator(tmp_path, monkeypatch)
+    runner.preflight()
+
+    def fail_manifest(*args: object, **kwargs: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(runner, "_write_manifest", fail_manifest)
+    with pytest.raises(LifecycleError, match="disk full"):
+        runner.activate(execute=True)
+    state = runner.state_store.read()
+    assert state is not None and state.state == "failed"
+
+
+def test_fetch_manifest_rename_failure_leaves_no_partial_final(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = orchestrator(tmp_path, monkeypatch)
+
+    def fail_replace(*args: object, **kwargs: object) -> None:
+        raise OSError("rename failed")
+
+    monkeypatch.setattr("drflex_lab.lifecycle.os.replace", fail_replace)
+    with pytest.raises(OSError, match="rename"):
+        runner.fetch(execute=True)
+    assert not list(runner.inventory.artifact_directory.glob("*.manifest.json"))
+
+
+def test_manifest_write_failure_leaves_no_partial_final(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = orchestrator(tmp_path, monkeypatch)
+
+    def fail_dump(*args: object, **kwargs: object) -> None:
+        raise OSError("write failed")
+
+    monkeypatch.setattr("drflex_lab.lifecycle.json.dump", fail_dump)
+    with pytest.raises(OSError, match="write"):
+        runner.fetch(execute=True)
+    assert not list(runner.inventory.artifact_directory.glob("*.manifest.json"))
+
+
+def test_fetch_parent_fsync_fault_publishes_failed_not_success(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = orchestrator(tmp_path, monkeypatch)
+    real_fsync = os.fsync
+    failures = 0
+
+    def fail_first_parent_fsync(descriptor: int) -> None:
+        nonlocal failures
+        if descriptor == runner._artifact_directory_fd and failures == 0:
+            failures += 1
+            raise OSError("fsync failed")
+        real_fsync(descriptor)
+
+    monkeypatch.setattr("drflex_lab.lifecycle.os.fsync", fail_first_parent_fsync)
+    with pytest.raises(OSError, match="fsync"):
+        runner.fetch(execute=True)
+    manifests = list(runner.inventory.artifact_directory.glob("*.manifest.json"))
+    assert len(manifests) == 1
+    assert json.loads(manifests[0].read_text())["outcome"] == "failed"
+
+
+def test_activation_state_save_fault_marks_manifest_and_state_failed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = orchestrator(tmp_path, monkeypatch)
+    runner.preflight()
+    real_write = runner.state_store.write
+    failed_once = False
+
+    def fail_healthy_once(state: LifecycleState) -> None:
+        nonlocal failed_once
+        if state.state == "healthy" and not failed_once:
+            failed_once = True
+            raise OSError("state save failed")
+        real_write(state)
+
+    monkeypatch.setattr(runner.state_store, "write", fail_healthy_once)
+    with pytest.raises(LifecycleError, match="state save"):
+        runner.activate(execute=True)
+    state = runner.state_store.read()
+    assert state is not None and state.state == "failed"
+    manifests = list(runner.inventory.artifact_directory.glob("*.manifest.json"))
+    assert len(manifests) == 1
+    assert json.loads(manifests[0].read_text())["outcome"] == "failed"
+
+
 def test_rollback_dry_run_loads_exact_canonical_target_without_inventory_resolution(
     tmp_path: Path,
 ) -> None:
@@ -795,3 +950,40 @@ def test_rollback_takes_operation_lock_before_reading_target(
         with pytest.raises((StateError, LifecycleError), match="lock"):
             runner.rollback(execute=True, profile_loader=loader)
     assert loaded == []
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["preflight"],
+        ["fetch", "--execute"],
+        ["activate", "--execute"],
+        ["stop", "--execute"],
+        ["status"],
+        ["logs"],
+    ],
+)
+def test_cli_runtime_construction_errors_are_redacted_without_traceback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    arguments: list[str],
+) -> None:
+    profile_path, _ = write_profile(tmp_path)
+    inventory_path = write_inventory(tmp_path)
+
+    def fail_runtime(*args: object, **kwargs: object) -> None:
+        raise OSError("operator node-a.example operator@node-a.example")
+
+    monkeypatch.setattr(cli_module, "Orchestrator", fail_runtime)
+    command = arguments[0]
+    suffix = arguments[1:]
+    result = CliRunner().invoke(
+        app,
+        [command, str(profile_path), "--inventory", str(inventory_path), *suffix],
+        env=environment(tmp_path),
+    )
+    assert result.exit_code == 1
+    assert "runtime error" in result.output.lower()
+    assert "operator" not in result.output
+    assert "node-a.example" not in result.output
+    assert "traceback" not in result.output.lower()

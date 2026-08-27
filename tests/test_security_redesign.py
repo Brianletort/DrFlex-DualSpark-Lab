@@ -432,6 +432,22 @@ def test_lock_keeps_stable_inode_across_three_process_contention(tmp_path: Path)
         assert path.stat().st_ino == inode
 
 
+def test_repeated_lock_contention_does_not_leak_directory_descriptors(
+    tmp_path: Path,
+) -> None:
+    descriptor_directory = Path("/proc/self/fd")
+    if not descriptor_directory.exists():
+        pytest.skip("descriptor accounting requires procfs")
+    path = tmp_path / "operation.lock"
+    with OperationLock(path, operation_id="holder"):
+        baseline = len(tuple(descriptor_directory.iterdir()))
+        for index in range(100):
+            with pytest.raises(StateError, match="held"):
+                with OperationLock(path, operation_id=f"contender-{index}"):
+                    pass
+        assert len(tuple(descriptor_directory.iterdir())) <= baseline + 1
+
+
 def test_state_store_rejects_illegal_transition_or_identity_change(tmp_path: Path) -> None:
     store = StateStore(tmp_path)
     initial = LifecycleState.new(

@@ -358,19 +358,26 @@ class OperationLock:
             stream.seek(0)
             holder = stream.read().strip() or "unknown holder"
             stream.close()
+            os.close(directory_fd)
             raise StateError(f"operation lock held by {holder}") from exc
-        stream.seek(0)
-        stream.truncate()
-        json.dump(
-            {
-                "operation_id": self.operation_id,
-                "pid": os.getpid(),
-            },
-            stream,
-            sort_keys=True,
-        )
-        stream.flush()
-        os.fsync(stream.fileno())
+        try:
+            stream.seek(0)
+            stream.truncate()
+            json.dump(
+                {
+                    "operation_id": self.operation_id,
+                    "pid": os.getpid(),
+                },
+                stream,
+                sort_keys=True,
+            )
+            stream.flush()
+            os.fsync(stream.fileno())
+        except BaseException:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+            stream.close()
+            os.close(directory_fd)
+            raise
         self._stream = stream
         self._directory_fd = directory_fd
         return self

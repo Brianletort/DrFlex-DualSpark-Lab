@@ -71,6 +71,12 @@ Only immutable qualified or promoted profiles may be fetched, activated, or
 selected for rollback. Drafts remain available for validation, rendering,
 inspection, and preflight.
 
+Activate, stop, and rollback dry-runs include the same automatic preflight
+performed by their execute path: all remote probes, the preflight HTTP gate,
+then every lifecycle command and repeated hold check. Execution and rendering
+consume one shared ordered step representation, and each remote step includes
+the same argv fingerprint in dry-run output.
+
 Read-only plan entries are typed probes using the fixed probe helper and
 kind-specific flags. Mutation entries are typed, allowlisted scripts beneath
 the fixed libexec root. Shells, interpreters, sudo, `-c`, arbitrary executable
@@ -100,6 +106,12 @@ terminate/kill escalation. State, lock, output, and manifest operations use
 stable private directory descriptors and descriptor-relative no-follow opens.
 Configured targets, separately parsed SSH users/hosts, and API values are
 redacted. `status` and `logs` are lock-free read-only operations:
+
+Manifest publication writes an exclusive private temporary file in the same
+opened artifact directory, fsyncs it, atomically replaces the final receipt,
+then fsyncs the directory. Activation remains `verifying` until its success
+manifest is durable. Any later state failure best-effort atomically replaces
+that receipt with a failed outcome before failed state is persisted.
 
 ```text
 labctl status PROFILE --inventory inventory.yaml
@@ -132,3 +144,8 @@ even when failure occurs during status, log, or fresh-hold checks before the
 first mutation. Rollback acquires the same operation lock before reading source
 state and holds it through target resolution, preflight, and activation while
 checking that source revision/run/profile identity did not race.
+
+Expected inventory, profile, state, executor, and filesystem failures are
+reported by the CLI as concise redacted nonzero errors. Runtime objects are
+constructed inside command error boundaries; expected failures do not expose
+tracebacks or resolved user/host/API values.

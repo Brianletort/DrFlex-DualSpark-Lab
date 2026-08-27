@@ -6,7 +6,9 @@ from pathlib import Path
 from typing import Annotated
 
 import typer
+from pydantic import ValidationError
 
+from .executor import ExecutionError
 from .inventory import (
     Inventory,
     InventoryError,
@@ -58,8 +60,16 @@ def _inputs(profile_path: Path, inventory_path: Path) -> tuple[Profile, Inventor
         raise typer.Exit(code=1) from exc
 
 
-def _failure(exc: Exception) -> None:
-    typer.echo(str(exc), err=True)
+def _failure(exc: Exception, inventory: Inventory | None = None) -> None:
+    message = str(exc)
+    if inventory is not None:
+        sensitive: set[str] = set(inventory.sensitive_values)
+        for value in tuple(sensitive):
+            if "@" in value:
+                sensitive.update(value.rsplit("@", 1))
+        for value in sorted(sensitive, key=len, reverse=True):
+            message = message.replace(value, "[REDACTED]")
+    typer.echo(f"runtime error: {message}", err=True)
     raise typer.Exit(code=1) from exc
 
 
@@ -85,8 +95,8 @@ def preflight(profile: Path, inventory: InventoryOption) -> None:
         state = Orchestrator(
             loaded_inventory, loaded_profile, profile_ref=str(profile)
         ).preflight()
-    except (LifecycleError, StateError) as exc:
-        _failure(exc)
+    except (LifecycleError, StateError, ExecutionError, OSError, UnicodeError) as exc:
+        _failure(exc, loaded_inventory)
     typer.echo(
         json.dumps(
             {
@@ -119,8 +129,8 @@ def fetch(
         receipts = Orchestrator(
             loaded_inventory, loaded_profile, profile_ref=str(profile)
         ).fetch(execute=True)
-    except (LifecycleError, StateError) as exc:
-        _failure(exc)
+    except (LifecycleError, StateError, ExecutionError, OSError, UnicodeError) as exc:
+        _failure(exc, loaded_inventory)
     if receipts is None:
         raise typer.Exit(code=1)
     typer.echo(f"fetch complete: receipt {receipts.receipt_id}")
@@ -137,14 +147,14 @@ def activate(
         _dry_run("activate", profile)
         return
     loaded_profile, loaded_inventory = _inputs(profile, inventory)
-    orchestrator = Orchestrator(
-        loaded_inventory, loaded_profile, profile_ref=str(profile)
-    )
     try:
+        orchestrator = Orchestrator(
+            loaded_inventory, loaded_profile, profile_ref=str(profile)
+        )
         orchestrator.preflight()
         state = orchestrator.activate(execute=True)
-    except (LifecycleError, StateError) as exc:
-        _failure(exc)
+    except (LifecycleError, StateError, ExecutionError, OSError, UnicodeError) as exc:
+        _failure(exc, loaded_inventory)
     typer.echo(f"healthy: operation {state.operation_id}")
 
 
@@ -159,14 +169,14 @@ def stop(
         _dry_run("stop", profile)
         return
     loaded_profile, loaded_inventory = _inputs(profile, inventory)
-    orchestrator = Orchestrator(
-        loaded_inventory, loaded_profile, profile_ref=str(profile)
-    )
     try:
+        orchestrator = Orchestrator(
+            loaded_inventory, loaded_profile, profile_ref=str(profile)
+        )
         orchestrator.preflight()
         state = orchestrator.stop(execute=True)
-    except (LifecycleError, StateError) as exc:
-        _failure(exc)
+    except (LifecycleError, StateError, ExecutionError, OSError, UnicodeError) as exc:
+        _failure(exc, loaded_inventory)
     typer.echo(f"stopped: operation {state.operation_id}")
 
 
@@ -178,8 +188,8 @@ def status(profile: Path, inventory: InventoryOption) -> None:
         receipts = Orchestrator(
             loaded_inventory, loaded_profile, profile_ref=profile
         ).status()
-    except (LifecycleError, StateError) as exc:
-        _failure(exc)
+    except (LifecycleError, StateError, ExecutionError, OSError, UnicodeError) as exc:
+        _failure(exc, loaded_inventory)
     typer.echo(f"status: {len(receipts)} redacted receipts")
 
 
@@ -195,8 +205,8 @@ def logs(
         receipts = Orchestrator(
             loaded_inventory, loaded_profile, profile_ref=profile
         ).logs(rank)
-    except (LifecycleError, StateError) as exc:
-        _failure(exc)
+    except (LifecycleError, StateError, ExecutionError, OSError, UnicodeError) as exc:
+        _failure(exc, loaded_inventory)
     typer.echo(f"logs: {len(receipts)} redacted receipts")
 
 
@@ -234,9 +244,19 @@ def rollback(
             typer.echo("safety gates and exact ordered target activation plan:")
             for index, phase in enumerate(ordered_plan(target, "activate"), start=1):
                 typer.echo(f"{index}. {phase}")
-        except (InventoryError, ProfileError, LifecycleError, StateError) as exc:
+        except (
+            InventoryError,
+            ProfileError,
+            LifecycleError,
+            StateError,
+            ExecutionError,
+            OSError,
+            UnicodeError,
+            ValidationError,
+        ) as exc:
             _failure(exc)
         return
+    loaded_inventory: Inventory | None = None
     try:
         loaded_inventory = load_inventory(inventory, os.environ)
         state = StateStore(
@@ -251,8 +271,17 @@ def rollback(
             active_profile,
             profile_ref=state.rollback_profile,
         ).rollback(execute=True, profile_loader=validate_profile)
-    except (InventoryError, ProfileError, LifecycleError, StateError) as exc:
-        _failure(exc)
+    except (
+        InventoryError,
+        ProfileError,
+        LifecycleError,
+        StateError,
+        ExecutionError,
+        OSError,
+        UnicodeError,
+        ValidationError,
+    ) as exc:
+        _failure(exc, loaded_inventory)
     typer.echo(f"healthy rollback: operation {result.operation_id}")
 
 
@@ -282,7 +311,7 @@ def recover(
             expected_directory_identity=layout.state_directory_identity,
         ):
             state = store.recover("unknown rank state explicitly acknowledged")
-    except (InventoryError, StateError) as exc:
+    except (InventoryError, StateError, OSError, UnicodeError) as exc:
         _failure(exc)
     typer.echo(f"recovered local state at revision {state.revision}; run preflight next")
 
