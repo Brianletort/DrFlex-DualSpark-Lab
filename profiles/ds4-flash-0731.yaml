@@ -2,31 +2,65 @@ schema_version: "1"
 status: draft
 model:
   name: DS4 Flash 0731
-  repository: example-public/ds4-flash-0731
-  revision: UNRESOLVED
+  repository: deepseek-ai/DeepSeek-V4-Flash-0731
+  revision: 9e165c30e2704aec5d9d593cce3eebd58bbef1cb
 runtime:
-  engine: sglang
-  image: example-public/sglang
-  image_digest: UNRESOLVED
-  runtime_revision: UNRESOLVED
+  engine: vllm
+  image: ghcr.io/anemll/dspark-vllm-gx10:0.1.1
+  image_digest: sha256:a83948492cf13df455170fb42885f5ef4db54fefe0feff0f841ecbff464ac9d8
+  runtime_revision: 47503f8e38dadd4dededca798150db2619594fce
 serving:
   tensor_parallel: 2
-  max_context: 32768
-  concurrency: 1
-  kv_dtype: auto
+  max_context: 1048576
+  concurrency: 6
+  kv_dtype: nvfp4_ds_mla
   eager: false
+  max_model_length: 1048576
+  max_num_seqs: 6
+  max_num_batched_tokens: 8192
+  long_prefill_token_threshold: 1024
+  gpu_memory_utilization: 0.835
+  block_size: 256
+  speculation_method: dspark
+  speculative_tokens: 6
+  draft_sampling: greedy
+  cuda_graph_capture_size: 42
+  moe_backend: flashinfer_b12x
+  tool_parser: deepseek_v4
+  reasoning_parser: deepseek_v4
+  default_thinking: false
+  prefix_caching: true
+  prompt_token_details: true
+  async_scheduling: true
+  chunked_prefill: true
+  flashinfer_autotune: true
 launch:
   rank_0:
-    role: leader
+    role: worker
     node_ref: node-0
     command_env:
       PORT: "8000"
   rank_1:
-    role: worker
+    role: leader
     node_ref: node-1
     command_env:
       PORT: "8000"
 health:
   endpoint: /health
   expected_status: 200
+recipe:
+  repository: https://github.com/MiaAI-Lab/DeepSeek-v4-Flash-DSpark-2x-DGX-Spark
+  revision: a462a9e541c684b58c7f380bbd92c7d851557f31
+  license: MIT
+topology:
+  nodes: 2
+  hardware: GB10
+  tensor_parallel: 2
+  pipeline_parallel: 1
+  launch_order: worker-first/head-second
+  transport: RoCE
+qualification:
+  live_evidence: read_only
+  rollback_verified: false
+  rollback_receipt: null
 rollback_target: null

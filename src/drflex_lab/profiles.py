@@ -57,12 +57,52 @@ class RuntimeSpec(StrictModel):
         return value
 
 
+class RecipeSpec(StrictModel):
+    repository: str | None = None
+    revision: Revision | None = None
+    license: str | None = None
+
+
 class ServingSpec(StrictModel):
     tensor_parallel: int = Field(ge=1)
     max_context: int = Field(ge=1)
     concurrency: int = Field(ge=1)
     kv_dtype: str
     eager: bool
+    max_model_length: int | None = Field(default=None, ge=1)
+    max_num_seqs: int | None = Field(default=None, ge=1)
+    max_num_batched_tokens: int | None = Field(default=None, ge=1)
+    long_prefill_token_threshold: int | None = Field(default=None, ge=0)
+    gpu_memory_utilization: float | None = Field(default=None, ge=0, le=1)
+    block_size: int | None = Field(default=None, ge=1)
+    speculation_method: str | None = None
+    speculative_tokens: int | None = Field(default=None, ge=0)
+    draft_sampling: str | None = None
+    cuda_graph_capture_size: int | None = Field(default=None, ge=1)
+    moe_backend: str | None = None
+    tool_parser: str | None = None
+    reasoning_parser: str | None = None
+    default_thinking: bool | None = None
+    prefix_caching: bool | None = None
+    prompt_token_details: bool | None = None
+    async_scheduling: bool | None = None
+    chunked_prefill: bool | None = None
+    flashinfer_autotune: bool | None = None
+
+
+class TopologySpec(StrictModel):
+    nodes: int = Field(default=2, ge=1)
+    hardware: str | None = None
+    tensor_parallel: int = Field(default=2, ge=1)
+    pipeline_parallel: int = Field(default=1, ge=1)
+    launch_order: str | None = None
+    transport: str | None = None
+
+
+class QualificationSpec(StrictModel):
+    live_evidence: str = "read_only"
+    rollback_verified: bool = False
+    rollback_receipt: str | None = None
 
 
 class LaunchSpec(StrictModel):
@@ -87,6 +127,9 @@ class Profile(StrictModel):
     model: ModelSpec
     runtime: RuntimeSpec
     serving: ServingSpec
+    recipe: RecipeSpec = Field(default_factory=RecipeSpec)
+    topology: TopologySpec = Field(default_factory=TopologySpec)
+    qualification: QualificationSpec = Field(default_factory=QualificationSpec)
     launch: Launches
     health: HealthSpec
     rollback_target: str | None = None
@@ -98,14 +141,20 @@ class Profile(StrictModel):
                 label
                 for label, value in (
                     ("model revision", self.model.revision),
+                    ("runtime image", self.runtime.image),
                     ("image digest", self.runtime.image_digest),
                     ("runtime revision", self.runtime.runtime_revision),
+                    ("recipe revision", self.recipe.revision or "UNRESOLVED"),
                 )
                 if value == "UNRESOLVED"
             ]
             if unresolved:
                 details = ", ".join(unresolved)
                 raise ValueError(f"unresolved pins prevent {self.status} profile: {details}")
+            if not self.qualification.rollback_verified:
+                raise ValueError(f"rollback verification required before {self.status} profile")
+            if not self.recipe.repository or not self.recipe.license:
+                raise ValueError(f"recipe provenance required before {self.status} profile")
             mutable = [
                 label
                 for label, value in (

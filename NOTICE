@@ -3,3 +3,7 @@ Copyright 2026 DrFlex Dual Spark Lab contributors
 
 This product includes software developed by the DrFlex Dual Spark Lab
 contributors. Original work is licensed under the Apache License, Version 2.0.
+
+The DS4 profile references the MIT-licensed public recipe at:
+https://github.com/MiaAI-Lab/DeepSeek-v4-Flash-DSpark-2x-DGX-Spark
+No upstream source code is vendored in this repository.
