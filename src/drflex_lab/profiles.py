@@ -41,6 +41,7 @@ class RuntimeSpec(StrictModel):
     image: str
     image_digest: str
     runtime_revision: Revision
+    active_build: str | None = None
 
     @field_validator("image_digest")
     @classmethod
@@ -57,12 +58,67 @@ class RuntimeSpec(StrictModel):
         return value
 
 
+class RecipeSpec(StrictModel):
+    repository: str | None = None
+    revision: Revision | None = None
+    license: str | None = None
+
+    @field_validator("revision")
+    @classmethod
+    def valid_revision(cls, value: Revision | None) -> Revision | None:
+        if value is not None and not _IMMUTABLE_REVISION.fullmatch(value):
+            raise ValueError("recipe revision must be a 40-character lowercase commit SHA")
+        return value
+
+
 class ServingSpec(StrictModel):
     tensor_parallel: int = Field(ge=1)
     max_context: int = Field(ge=1)
     concurrency: int = Field(ge=1)
     kv_dtype: str
     eager: bool
+    max_model_length: int | None = Field(default=None, ge=1)
+    max_num_seqs: int | None = Field(default=None, ge=1)
+    max_num_batched_tokens: int | None = Field(default=None, ge=1)
+    long_prefill_token_threshold: int | None = Field(default=None, ge=0)
+    gpu_memory_utilization: float | None = Field(default=None, ge=0, le=1)
+    block_size: int | None = Field(default=None, ge=1)
+    speculation_method: str | None = None
+    speculative_tokens: int | None = Field(default=None, ge=0)
+    draft_sampling: str | None = None
+    cuda_graph_capture_size: int | None = Field(default=None, ge=1)
+    moe_backend: str | None = None
+    tool_parser: str | None = None
+    reasoning_parser: str | None = None
+    default_thinking: bool | None = None
+    prefix_caching: bool | None = None
+    prompt_token_details: bool | None = None
+    async_scheduling: bool | None = None
+    chunked_prefill: bool | None = None
+    flashinfer_autotune: bool | None = None
+
+
+class TopologySpec(StrictModel):
+    nodes: int = Field(default=2, ge=1)
+    hardware: str | None = None
+    tensor_parallel: int = Field(default=2, ge=1)
+    pipeline_parallel: int = Field(default=1, ge=1)
+    launch_order: str | None = None
+    transport: str | None = None
+
+
+class RollbackReceipt(StrictModel):
+    receipt_id: str
+    completed: bool
+    ranks_healthy: bool
+    health_healthy: bool
+    model_id: str
+
+
+class QualificationSpec(StrictModel):
+    live_evidence: str = "read_only"
+    rollback_verified: bool = False
+    rollback_receipt: RollbackReceipt | None = None
 
 
 class LaunchSpec(StrictModel):
@@ -79,6 +135,7 @@ class Launches(StrictModel):
 class HealthSpec(StrictModel):
     endpoint: str
     expected_status: int = Field(ge=100, le=599)
+    served_model_name: str | None = None
 
 
 class Profile(StrictModel):
@@ -87,6 +144,9 @@ class Profile(StrictModel):
     model: ModelSpec
     runtime: RuntimeSpec
     serving: ServingSpec
+    recipe: RecipeSpec = Field(default_factory=RecipeSpec)
+    topology: TopologySpec = Field(default_factory=TopologySpec)
+    qualification: QualificationSpec = Field(default_factory=QualificationSpec)
     launch: Launches
     health: HealthSpec
     rollback_target: str | None = None
@@ -98,14 +158,36 @@ class Profile(StrictModel):
                 label
                 for label, value in (
                     ("model revision", self.model.revision),
+                    ("runtime image", self.runtime.image),
                     ("image digest", self.runtime.image_digest),
                     ("runtime revision", self.runtime.runtime_revision),
+                    ("recipe revision", self.recipe.revision or "UNRESOLVED"),
                 )
                 if value == "UNRESOLVED"
             ]
             if unresolved:
                 details = ", ".join(unresolved)
                 raise ValueError(f"unresolved pins prevent {self.status} profile: {details}")
+            if not self.qualification.rollback_verified:
+                raise ValueError(f"rollback verification required before {self.status} profile")
+            receipt = self.qualification.rollback_receipt
+            if receipt is None or not (
+                receipt.completed
+                and receipt.ranks_healthy
+                and receipt.health_healthy
+                and receipt.model_id
+            ):
+                raise ValueError(
+                    f"completed rollback receipt required before {self.status} profile"
+                )
+            if receipt.model_id != self.health.served_model_name:
+                raise ValueError(
+                    "rollback receipt model identity does not match expected model identity"
+                )
+            if not self.recipe.repository or not self.recipe.license:
+                raise ValueError(f"recipe provenance required before {self.status} profile")
+            if not _IMMUTABLE_REVISION.fullmatch(self.recipe.revision or ""):
+                raise ValueError(f"immutable recipe revision required for {self.status} profile")
             mutable = [
                 label
                 for label, value in (
@@ -117,6 +199,29 @@ class Profile(StrictModel):
             if mutable:
                 details = ", ".join(mutable)
                 raise ValueError(f"immutable pins required for {self.status} profile: {details}")
+        if self.topology.tensor_parallel != self.serving.tensor_parallel:
+            raise ValueError("topology tensor_parallel must match serving tensor_parallel")
+        if (
+            self.serving.max_model_length is not None
+            and self.serving.max_model_length != self.serving.max_context
+        ):
+            raise ValueError("serving max_model_length must match max_context")
+        if (
+            self.serving.max_num_seqs is not None
+            and self.serving.max_num_seqs != self.serving.concurrency
+        ):
+            raise ValueError("serving max_num_seqs must match concurrency")
+        if (
+            self.topology.nodes != 2
+            or self.topology.launch_order == "worker-first/head-second"
+            and (
+                self.launch.rank_0.role != "worker"
+                or self.launch.rank_0.node_ref != "node-0"
+                or self.launch.rank_1.role != "leader"
+                or self.launch.rank_1.node_ref != "node-1"
+            )
+        ):
+            raise ValueError("topology rank ordering does not match launch order")
         return self
 
 
