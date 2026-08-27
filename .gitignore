@@ -1,6 +1,8 @@
 .env
 .env.*
 !.env.example
+inventory.yaml
+inventory.local.yaml
 .venv/
 __pycache__/
 .pytest_cache/

@@ -1,0 +1,17 @@
+schema_version: "1"
+nodes:
+  node-0:
+    ssh_target_env: LAB_NODE_0_SSH_TARGET
+    roce_interfaces:
+      - REPLACE_WITH_LOCAL_INTERFACE
+  node-1:
+    ssh_target_env: LAB_NODE_1_SSH_TARGET
+    roce_interfaces:
+      - REPLACE_WITH_LOCAL_INTERFACE
+connection_timeout_seconds: 10
+command_timeout_seconds: 120
+expected_architecture: aarch64
+state_directory: null
+artifact_directory: null
+api_base_url_env: LAB_API_BASE_URL
+ssh_executable: ssh

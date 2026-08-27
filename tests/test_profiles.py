@@ -15,6 +15,34 @@ RECEIPT_YAML = """rollback_receipt:
     ranks_healthy: true
     health_healthy: true
     model_id: deepseek-v4-flash-0731"""
+OPERATION_YAML = """
+operations:
+  preflight: &both_nodes
+    node-0: [["true"]]
+    node-1: [["true"]]
+  status: *both_nodes
+  logs: *both_nodes
+  fetch: *both_nodes
+  stop: *both_nodes
+  rank_absence: *both_nodes
+  start_worker: [["true"]]
+  worker_check: [["true"]]
+  start_leader: [["true"]]
+  health_check: [["true"]]
+  rank_health: *both_nodes
+  health_endpoint: /health
+  expected_served_model_id: deepseek-v4-flash-0731
+  rollback_profile: rollback-target.yaml
+"""
+
+
+def qualified_source() -> str:
+    source = (PROFILE_DIR / "ds4-flash-0731.yaml").read_text()
+    source = source.replace("status: draft", "status: qualified")
+    source = source.replace("rollback_verified: false", "rollback_verified: true")
+    source = source.replace("rollback_receipt: null", RECEIPT_YAML)
+    source = source.replace("rollback_target: null", "rollback_target: rollback-target.yaml")
+    return source + OPERATION_YAML
 
 
 def test_loads_valid_draft_profile() -> None:
@@ -91,10 +119,7 @@ def test_ds4_profile_contains_verified_provenance_and_serving_settings() -> None
 
 def test_rollback_receipt_model_identity_must_match_profile(tmp_path: Path) -> None:
     path = tmp_path / "qualified.yaml"
-    source = (PROFILE_DIR / "ds4-flash-0731.yaml").read_text()
-    source = source.replace("status: draft", "status: qualified")
-    source = source.replace("rollback_verified: false", "rollback_verified: true")
-    source = source.replace("rollback_receipt: null", RECEIPT_YAML)
+    source = qualified_source()
     path.write_text(source)
     assert validate_profile(path).status == "qualified"
     path.write_text(source.replace("model_id: deepseek-v4-flash-0731", "model_id: wrong"))
@@ -115,10 +140,7 @@ def test_rank_order_must_match_worker_first_head_second(tmp_path: Path) -> None:
 
 def test_non_draft_profile_requires_completed_rollback_receipt(tmp_path: Path) -> None:
     path = tmp_path / "qualified.yaml"
-    source = (PROFILE_DIR / "ds4-flash-0731.yaml").read_text()
-    source = source.replace("status: draft", "status: qualified")
-    source = source.replace("rollback_verified: false", "rollback_verified: true")
-    source = source.replace("rollback_receipt: null", RECEIPT_YAML)
+    source = qualified_source()
     path.write_text(source)
     assert validate_profile(path).status == "qualified"
 

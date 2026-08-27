@@ -138,6 +138,90 @@ class HealthSpec(StrictModel):
     served_model_name: str | None = None
 
 
+NodeRef = Literal["node-0", "node-1"]
+type Argv = tuple[str, ...]
+type CommandList = tuple[Argv, ...]
+type NodeCommands = dict[NodeRef, CommandList]
+
+
+class OperationPlan(StrictModel):
+    """Tokenized lifecycle commands; arbitrary shell strings are never accepted."""
+
+    preflight: NodeCommands | None = None
+    status: NodeCommands | None = None
+    logs: NodeCommands | None = None
+    fetch: NodeCommands | None = None
+    stop: NodeCommands | None = None
+    rank_absence: NodeCommands | None = None
+    start_worker: CommandList | None = None
+    worker_check: CommandList | None = None
+    start_leader: CommandList | None = None
+    health_check: CommandList | None = None
+    rank_health: NodeCommands | None = None
+    health_endpoint: str | None = None
+    expected_served_model_id: str | None = None
+    rollback_profile: str | None = None
+
+    @model_validator(mode="after")
+    def safe_tokenized_commands(self) -> "OperationPlan":
+        command_groups = (
+            self.start_worker,
+            self.worker_check,
+            self.start_leader,
+            self.health_check,
+        )
+        node_groups = (
+            self.preflight,
+            self.status,
+            self.logs,
+            self.fetch,
+            self.stop,
+            self.rank_absence,
+            self.rank_health,
+        )
+        commands = [command for group in command_groups if group for command in group]
+        commands.extend(
+            command
+            for group in node_groups
+            if group
+            for node_commands in group.values()
+            for command in node_commands
+        )
+        for command in commands:
+            if not command or any(
+                not token or any(ord(char) < 32 or ord(char) == 127 for char in token)
+                for token in command
+            ):
+                raise ValueError("operation argv lists require safe, non-empty tokens")
+        for group in node_groups:
+            if group is not None and set(group) != {"node-0", "node-1"}:
+                raise ValueError("node operation commands require node-0 and node-1")
+        if self.rollback_profile is not None:
+            reference = Path(self.rollback_profile)
+            if reference.is_absolute() or ".." in reference.parts:
+                raise ValueError("rollback profile reference must be a safe relative path")
+        return self
+
+    def missing_required_fields(self) -> tuple[str, ...]:
+        required = (
+            "preflight",
+            "status",
+            "logs",
+            "fetch",
+            "stop",
+            "rank_absence",
+            "start_worker",
+            "worker_check",
+            "start_leader",
+            "health_check",
+            "rank_health",
+            "health_endpoint",
+            "expected_served_model_id",
+            "rollback_profile",
+        )
+        return tuple(name for name in required if not getattr(self, name))
+
+
 class Profile(StrictModel):
     schema_version: Literal["1"]
     status: Literal["draft", "qualified", "promoted"]
@@ -150,6 +234,7 @@ class Profile(StrictModel):
     launch: Launches
     health: HealthSpec
     rollback_target: str | None = None
+    operations: OperationPlan | None = None
 
     @model_validator(mode="after")
     def qualified_pins(self) -> "Profile":
@@ -199,6 +284,26 @@ class Profile(StrictModel):
             if mutable:
                 details = ", ".join(mutable)
                 raise ValueError(f"immutable pins required for {self.status} profile: {details}")
+            if self.operations is None or self.operations.missing_required_fields():
+                missing = (
+                    self.operations.missing_required_fields()
+                    if self.operations is not None
+                    else ("operations",)
+                )
+                raise ValueError(
+                    f"complete operation plan required for {self.status} profile: "
+                    + ", ".join(missing)
+                )
+        if self.operations is not None:
+            if self.operations.health_endpoint not in (None, self.health.endpoint):
+                raise ValueError("operation plan health endpoint does not match profile")
+            if self.operations.expected_served_model_id not in (
+                None,
+                self.health.served_model_name,
+            ):
+                raise ValueError("operation plan model identity does not match profile")
+            if self.operations.rollback_profile not in (None, self.rollback_target):
+                raise ValueError("operation plan rollback reference does not match profile")
         if self.topology.tensor_parallel != self.serving.tensor_parallel:
             raise ValueError("topology tensor_parallel must match serving tensor_parallel")
         if (
