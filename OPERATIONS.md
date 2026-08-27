@@ -44,7 +44,11 @@ or commit. When directories are omitted, state and artifacts resolve beneath
 the applicable XDG state and data locations.
 
 The loader rejects unknown fields, unresolved environment variables, unsafe
-targets, controls, traversal, and group/world-accessible inventory files.
+targets, controls, traversal, symlinks, wrong ownership, and group/world-
+accessible inventory files. It opens inventory once with no-follow semantics.
+State and artifact paths must be absolute, normalized, owned private
+directories. `allowed_profile_root` bounds canonical activation and rollback
+profile paths.
 OpenSSH strict host-key checking remains enabled. Establish approved host keys
 and non-interactive least-privilege sudo out of band. The CLI does not provide
 password automation, cannot satisfy interactive sudo, and never weakens sudo.
@@ -67,16 +71,28 @@ Only immutable qualified or promoted profiles may be fetched, activated, or
 selected for rollback. Drafts remain available for validation, rendering,
 inspection, and preflight.
 
-Preflight is read-only on both nodes and must prove architecture, configured
-interfaces, parseable capacity, active HA hold, ports/health reachability, and
-rank/model identity. Activation captures bounded status and logs, proves both
-ranks absent, starts the worker before the leader, then proves model identity
-and both ranks before recording healthy state. Stop and activation fail closed
-unless the remote hold has already been confirmed.
+Read-only plan entries are typed probes using the fixed probe helper and
+kind-specific flags. Mutation entries are typed, allowlisted scripts beneath
+the fixed libexec root. Shells, interpreters, sudo, `-c`, arbitrary executable
+paths, metacharacters, redirections, and service/package/container mutation in
+read-only phases are rejected.
 
-State and receipt metadata are stored atomically in the configured state
-directory. Command outputs are bounded and configured targets and API values
-are redacted. `status` and `logs` are lock-free read-only operations:
+Every probe emits exactly one JSON object line. Unknown keys, extra lines,
+wrong types, false gates, mismatched pins, and wrong model IDs fail. Preflight
+proves architecture, configured interfaces, positive disk/memory capacity,
+hold, rank presence, model identity, and exact pins. Its receipt is bound to
+the profile and inventory digests and expires after the configured short TTL.
+Activation consumes that state through legal transitions, rechecks hold under
+the stable exclusive lock before mutation and after material phases, proves
+both ranks absent, starts and verifies worker before leader, then polls the
+configured API endpoint for the exact HTTP status and model ID. Command success
+alone can never record healthy.
+
+State, fetch manifests, and receipt metadata are stored atomically. Receipt
+references are relative opaque IDs; command output is chunk-drained with fixed
+retention and deterministic truncation markers. Configured targets, separately
+parsed SSH users/hosts, and API values are redacted. `status` and `logs` are
+lock-free read-only operations:
 
 ```text
 labctl status PROFILE --inventory inventory.yaml
@@ -84,7 +100,15 @@ labctl logs PROFILE --inventory inventory.yaml --rank node-0
 ```
 
 On failure, leave the HA hold in place and inspect the redacted receipts. Never
-delete or rewrite failed state to force progress. Resolve the reported rank,
-hold, timeout, pin, or model-identity gate, run preflight again, and review a
-new dry-run. Escalate any partial stop or one-rank condition; the CLI never
-claims success for either.
+delete or rewrite failed state to force progress. Failed or interrupted states
+block preflight. After ranks and hold are checked out of band, explicitly
+acknowledge unknown rank state:
+
+```text
+labctl recover --inventory inventory.yaml --acknowledge-unknown-rank-state
+```
+
+Then run preflight and review a new dry-run. Escalate any partial stop or
+one-rank condition; the CLI never claims success for either. Rollback dry-run
+reads state and the canonical target without resolving connection environment,
+and refuses missing, symlinked, drifted, draft, or changed targets.

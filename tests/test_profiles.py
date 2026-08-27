@@ -3,6 +3,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 
 from drflex_lab.evidence import load_bakeoff, load_baseline
 from drflex_lab.profiles import ProfileError, load_profile, validate_profile
@@ -15,34 +16,98 @@ RECEIPT_YAML = """rollback_receipt:
     ranks_healthy: true
     health_healthy: true
     model_id: deepseek-v4-flash-0731"""
-OPERATION_YAML = """
-operations:
-  preflight: &both_nodes
-    node-0: [["true"]]
-    node-1: [["true"]]
-  status: *both_nodes
-  logs: *both_nodes
-  fetch: *both_nodes
-  stop: *both_nodes
-  rank_absence: *both_nodes
-  start_worker: [["true"]]
-  worker_check: [["true"]]
-  start_leader: [["true"]]
-  health_check: [["true"]]
-  rank_health: *both_nodes
-  health_endpoint: /health
-  expected_served_model_id: deepseek-v4-flash-0731
-  rollback_profile: rollback-target.yaml
-"""
+
+
+def _probe(kind: str, phase: str = "preflight") -> dict[str, object]:
+    return {
+        "kind": kind,
+        "phase": phase,
+        "argv": ["/opt/drflex/libexec/lab-probe", "--kind", kind],
+    }
 
 
 def qualified_source() -> str:
-    source = (PROFILE_DIR / "ds4-flash-0731.yaml").read_text()
-    source = source.replace("status: draft", "status: qualified")
-    source = source.replace("rollback_verified: false", "rollback_verified: true")
-    source = source.replace("rollback_receipt: null", RECEIPT_YAML)
-    source = source.replace("rollback_target: null", "rollback_target: rollback-target.yaml")
-    return source + OPERATION_YAML
+    raw = yaml.safe_load((PROFILE_DIR / "ds4-flash-0731.yaml").read_text())
+    raw["status"] = "qualified"
+    raw["qualification"]["rollback_verified"] = True
+    raw["qualification"]["rollback_receipt"] = {
+        "receipt_id": "test",
+        "completed": True,
+        "ranks_healthy": True,
+        "health_healthy": True,
+        "model_id": "deepseek-v4-flash-0731",
+    }
+    raw["rollback_target"] = "rollback-target.yaml"
+    preflight = [
+        _probe(kind)
+        for kind in (
+            "architecture",
+            "roce",
+            "disk",
+            "memory",
+            "hold",
+            "rank_presence",
+            "model_identity",
+            "pin_evidence",
+        )
+    ]
+    node_preflight = {"node-0": preflight, "node-1": preflight}
+    status = {
+        node: [_probe("hold", "status"), _probe("rank_presence", "status")]
+        for node in ("node-0", "node-1")
+    }
+    pin = {node: [_probe("pin_evidence")] for node in ("node-0", "node-1")}
+    raw["operations"] = {
+        "preflight": node_preflight,
+        "status": status,
+        "logs": {
+            node: [_probe("logs", "logs")] for node in ("node-0", "node-1")
+        },
+        "fetch_before": pin,
+        "fetch": {
+            node: [
+                {
+                    "kind": "fetch",
+                    "argv": ["/opt/drflex/libexec/fetch-model"],
+                }
+            ]
+            for node in ("node-0", "node-1")
+        },
+        "fetch_after": pin,
+        "hold": {
+            node: [_probe("hold", "status")] for node in ("node-0", "node-1")
+        },
+        "stop": {
+            node: [
+                {"kind": "stop", "argv": ["/opt/drflex/libexec/stop-rank"]}
+            ]
+            for node in ("node-0", "node-1")
+        },
+        "rank_absence": {
+            node: [_probe("rank_absence", "status")]
+            for node in ("node-0", "node-1")
+        },
+        "start_worker": [
+            {
+                "kind": "start_worker",
+                "argv": ["/opt/drflex/libexec/start-worker"],
+            }
+        ],
+        "worker_readiness": [_probe("worker_readiness", "status")],
+        "start_leader": [
+            {
+                "kind": "start_leader",
+                "argv": ["/opt/drflex/libexec/start-leader"],
+            }
+        ],
+        "rank_health": {
+            node: [_probe("rank_health", "status")]
+            for node in ("node-0", "node-1")
+        },
+        "model_identity": [_probe("model_identity", "status")],
+        "rollback_profile": "rollback-target.yaml",
+    }
+    return yaml.safe_dump(raw, sort_keys=False)
 
 
 def test_loads_valid_draft_profile() -> None:

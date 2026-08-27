@@ -3,8 +3,9 @@
 import fcntl
 import json
 import os
-import socket
+import stat
 import uuid
+from datetime import datetime
 from pathlib import Path
 from typing import IO, Literal
 
@@ -65,6 +66,9 @@ class LifecycleState(BaseModel):
     rollback_profile_digest: str | None = None
     target_profile: str | None = None
     target_profile_digest: str | None = None
+    inventory_digest: str | None = None
+    preflight_expires_at: datetime | None = None
+    recovery_acknowledged: bool = False
     hold_confirmed: bool = False
     hold_preserved: bool = True
     receipts: tuple[dict[str, object], ...] = ()
@@ -81,6 +85,9 @@ class LifecycleState(BaseModel):
         rollback_profile_digest: str | None = None,
         target_profile: str | None = None,
         target_profile_digest: str | None = None,
+        inventory_digest: str | None = None,
+        preflight_expires_at: datetime | None = None,
+        recovery_acknowledged: bool = False,
         hold_confirmed: bool = False,
     ) -> "LifecycleState":
         return cls(
@@ -93,6 +100,9 @@ class LifecycleState(BaseModel):
             rollback_profile_digest=rollback_profile_digest,
             target_profile=target_profile,
             target_profile_digest=target_profile_digest,
+            inventory_digest=inventory_digest,
+            preflight_expires_at=preflight_expires_at,
+            recovery_acknowledged=recovery_acknowledged,
             hold_confirmed=hold_confirmed,
         )
 
@@ -114,10 +124,25 @@ class StateStore:
         self.path = directory / "state.json"
 
     def read(self) -> LifecycleState | None:
-        if not self.path.exists():
-            return None
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            descriptor = os.open(
+                self.path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            )
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise StateError("state file could not be opened safely") from exc
+        try:
+            metadata = os.fstat(descriptor)
+            if (
+                not stat.S_ISREG(metadata.st_mode)
+                or metadata.st_uid != os.getuid()
+                or stat.S_IMODE(metadata.st_mode) & 0o077
+            ):
+                raise StateError("state file owner/type/mode is unsafe")
+            with os.fdopen(descriptor, encoding="utf-8") as stream:
+                descriptor = -1
+                raw = json.load(stream)
             if not isinstance(raw, dict) or raw.get("schema_version") != "1":
                 raise StateError("incompatible lifecycle state schema")
             return LifecycleState.model_validate(raw)
@@ -125,16 +150,54 @@ class StateStore:
             raise
         except (OSError, json.JSONDecodeError, ValidationError) as exc:
             raise StateError(f"incompatible or corrupt lifecycle state: {exc}") from exc
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
 
     def write(self, state: LifecycleState) -> None:
         current = self.read()
-        if current is not None and state.revision <= current.revision:
-            raise StateError("stale lifecycle state revision")
+        if current is not None:
+            if state.revision != current.revision + 1:
+                raise StateError("stale lifecycle state revision")
+            if state.run_id == current.run_id:
+                if state.state not in _ALLOWED[current.state]:
+                    raise StateError(
+                        f"invalid lifecycle transition: {current.state} -> {state.state}"
+                    )
+                identities = (
+                    "operation_id",
+                    "target_profile",
+                    "target_profile_digest",
+                    "inventory_digest",
+                )
+                if any(getattr(state, name) != getattr(current, name) for name in identities):
+                    raise StateError("lifecycle run identity changed during transition")
+            elif state.state != "idle" or (
+                current.state
+                in (
+                    "stopping",
+                    "starting_worker",
+                    "starting_leader",
+                    "verifying",
+                    "failed",
+                )
+                and not state.recovery_acknowledged
+            ):
+                raise StateError("explicit operator recovery required before a new run")
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         temporary = self.path.with_name(f".{self.path.name}.{uuid.uuid4().hex}.tmp")
+        descriptor = -1
         try:
-            with temporary.open("x", encoding="utf-8") as stream:
-                os.chmod(temporary, 0o600)
+            descriptor = os.open(
+                temporary,
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_EXCL
+                | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                descriptor = -1
                 json.dump(state.model_dump(mode="json"), stream, sort_keys=True)
                 stream.flush()
                 os.fsync(stream.fileno())
@@ -145,7 +208,37 @@ class StateStore:
             finally:
                 os.close(directory_fd)
         finally:
+            if descriptor >= 0:
+                os.close(descriptor)
             temporary.unlink(missing_ok=True)
+
+    def recover(self, acknowledgement: str) -> LifecycleState:
+        """Explicitly acknowledge unknown rank state after an interrupted run."""
+        if not acknowledgement.strip() or any(ord(char) < 32 for char in acknowledgement):
+            raise StateError("operator recovery acknowledgement is required")
+        current = self.read()
+        if current is None or current.state not in (
+            "stopping",
+            "starting_worker",
+            "starting_leader",
+            "verifying",
+            "failed",
+        ):
+            raise StateError("state does not require operator recovery")
+        recovered = LifecycleState.new(
+            state="idle",
+            rollback_profile=current.rollback_profile,
+            rollback_profile_digest=current.rollback_profile_digest,
+            recovery_acknowledged=True,
+        ).model_copy(
+            update={
+                "revision": current.revision + 1,
+                "receipts": current.receipts,
+                "failure": f"operator recovery: {acknowledgement}",
+            }
+        )
+        self.write(recovered)
+        return recovered
 
 
 class OperationLock:
@@ -158,8 +251,23 @@ class OperationLock:
 
     def __enter__(self) -> "OperationLock":
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        stream = self.path.open("a+", encoding="utf-8")
-        os.chmod(self.path, 0o600)
+        try:
+            descriptor = os.open(
+                self.path,
+                os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+        except OSError as exc:
+            raise StateError("operation lock could not be opened safely") from exc
+        metadata = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != os.getuid()
+            or stat.S_IMODE(metadata.st_mode) != 0o600
+        ):
+            os.close(descriptor)
+            raise StateError("operation lock owner/type/mode is unsafe")
+        stream = os.fdopen(descriptor, "r+", encoding="utf-8")
         try:
             fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
@@ -173,7 +281,6 @@ class OperationLock:
             {
                 "operation_id": self.operation_id,
                 "pid": os.getpid(),
-                "host": socket.gethostname(),
             },
             stream,
             sort_keys=True,
@@ -188,5 +295,4 @@ class OperationLock:
             return
         fcntl.flock(self._stream.fileno(), fcntl.LOCK_UN)
         self._stream.close()
-        self.path.unlink(missing_ok=True)
         self._stream = None

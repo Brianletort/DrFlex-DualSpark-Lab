@@ -2,8 +2,10 @@
 
 import hashlib
 import os
+import selectors
 import shlex
 import subprocess
+import time
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -39,8 +41,8 @@ class CommandReceipt(BaseModel):
     ended_at: datetime
     exit_code: int | None
     timed_out: bool
-    stdout: str
-    stderr: str
+    stdout: str = Field(exclude=True)
+    stderr: str = Field(exclude=True)
     stdout_path: Path | None = None
     stderr_path: Path | None = None
     truncated: bool = False
@@ -90,7 +92,14 @@ class SubprocessExecutor:
         self.connect_timeout = connect_timeout
         self.command_timeout = command_timeout
         self.output_limit = output_limit
-        self.sensitive_values = tuple(value for value in sensitive_values if value)
+        expanded: set[str] = {value for value in sensitive_values if value}
+        for value in tuple(expanded):
+            if "@" in value:
+                user, host = value.rsplit("@", 1)
+                expanded.update((user, host))
+        self.sensitive_values = tuple(
+            sorted((value for value in expanded if value), key=len, reverse=True)
+        )
         self.artifact_directory = artifact_directory
 
     def _redact(self, value: str) -> str:
@@ -102,33 +111,70 @@ class SubprocessExecutor:
         self, process_argv: list[str], request: CommandRequest, *, fingerprint: tuple[str, ...]
     ) -> CommandReceipt:
         started_at = datetime.now(UTC)
+        process = subprocess.Popen(
+            process_argv,
+            shell=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+        )
+        if process.stdout is None or process.stderr is None:
+            process.kill()
+            raise ExecutionError("subprocess pipes were not created")
+        selector = selectors.DefaultSelector()
+        selector.register(process.stdout, selectors.EVENT_READ, "stdout")
+        selector.register(process.stderr, selectors.EVENT_READ, "stderr")
+        retained = {"stdout": bytearray(), "stderr": bytearray()}
+        truncated_streams: set[str] = set()
+        deadline = time.monotonic() + self.command_timeout
         timed_out = False
-        exit_code: int | None
-        stdout = ""
-        stderr = ""
-        try:
-            completed = subprocess.run(
-                process_argv,
-                shell=False,
-                capture_output=True,
-                text=True,
-                timeout=self.command_timeout,
-                check=False,
-            )
-            exit_code = completed.returncode
-            stdout = completed.stdout
-            stderr = completed.stderr
-        except subprocess.TimeoutExpired as exc:
-            timed_out = True
-            exit_code = None
-            stdout = exc.stdout.decode() if isinstance(exc.stdout, bytes) else exc.stdout or ""
-            stderr = exc.stderr.decode() if isinstance(exc.stderr, bytes) else exc.stderr or ""
+        terminated_at: float | None = None
+        while selector.get_map():
+            now = time.monotonic()
+            if not timed_out and now >= deadline:
+                timed_out = True
+                process.terminate()
+                terminated_at = now
+            elif (
+                timed_out
+                and terminated_at is not None
+                and process.poll() is None
+                and now - terminated_at >= 0.2
+            ):
+                process.kill()
+                terminated_at = None
+            events = selector.select(0.02)
+            for key, _ in events:
+                chunk = os.read(key.fd, 64 * 1024)
+                if not chunk:
+                    selector.unregister(key.fileobj)
+                    continue
+                stream_name = key.data
+                remaining = self.output_limit - len(retained[stream_name])
+                if remaining > 0:
+                    retained[stream_name].extend(chunk[:remaining])
+                if len(chunk) > max(remaining, 0):
+                    truncated_streams.add(stream_name)
+            if process.poll() is not None and not events:
+                for key in list(selector.get_map().values()):
+                    chunk = os.read(key.fd, 64 * 1024)
+                    if not chunk:
+                        selector.unregister(key.fileobj)
+        process.wait()
+        exit_code = None if timed_out else process.returncode
+        marker = b"\n[TRUNCATED]\n"
+        stdout_bytes = bytes(retained["stdout"])
+        stderr_bytes = bytes(retained["stderr"])
+        if "stdout" in truncated_streams:
+            stdout_bytes += marker
+        if "stderr" in truncated_streams:
+            stderr_bytes += marker
+        stdout = stdout_bytes.decode("utf-8")
+        stderr = stderr_bytes.decode("utf-8")
         ended_at = datetime.now(UTC)
         stdout = self._redact(stdout)
         stderr = self._redact(stderr)
-        truncated = len(stdout) > self.output_limit or len(stderr) > self.output_limit
-        stdout = stdout[: self.output_limit]
-        stderr = stderr[: self.output_limit]
+        truncated = bool(truncated_streams)
         stdout_path = self._write_output(stdout, "stdout")
         stderr_path = self._write_output(stderr, "stderr")
         return CommandReceipt(
@@ -149,13 +195,26 @@ class SubprocessExecutor:
         if self.artifact_directory is None:
             return None
         self.artifact_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        path = self.artifact_directory / f"{uuid.uuid4().hex}.{stream_name}.txt"
-        with path.open("x", encoding="utf-8") as stream:
-            os.chmod(path, 0o600)
+        artifact_id = f"{uuid.uuid4().hex}.{stream_name}.txt"
+        path = self.artifact_directory / artifact_id
+        descriptor = os.open(
+            path,
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
             stream.write(output)
             stream.flush()
             os.fsync(stream.fileno())
-        return path
+        directory_fd = os.open(self.artifact_directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+        return Path(artifact_id)
 
     def run_local(self, request: CommandRequest) -> CommandReceipt:
         """Run local argv directly with shell disabled."""

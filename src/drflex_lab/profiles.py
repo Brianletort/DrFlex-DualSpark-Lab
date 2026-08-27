@@ -1,11 +1,22 @@
 """Typed YAML profile loading and validation."""
 
+import os
 import re
+import stat
 from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
+
+from .commands import MutationCommand, ProbeCommand
 
 
 class ProfileError(ValueError):
@@ -137,62 +148,55 @@ class HealthSpec(StrictModel):
     expected_status: int = Field(ge=100, le=599)
     served_model_name: str | None = None
 
+    @field_validator("endpoint")
+    @classmethod
+    def safe_endpoint(cls, value: str) -> str:
+        if not re.fullmatch(r"/[A-Za-z0-9._~!$&'()*+,;=:@%/-]*", value) or ".." in value:
+            raise ValueError("health endpoint must be a safe API-relative path")
+        return value
+
 
 NodeRef = Literal["node-0", "node-1"]
 type Argv = tuple[str, ...]
-type CommandList = tuple[Argv, ...]
-type NodeCommands = dict[NodeRef, CommandList]
+type ProbeList = tuple[ProbeCommand, ...]
+type MutationList = tuple[MutationCommand, ...]
+type NodeProbeCommands = dict[NodeRef, ProbeList]
+type NodeMutationCommands = dict[NodeRef, MutationList]
 
 
 class OperationPlan(StrictModel):
     """Tokenized lifecycle commands; arbitrary shell strings are never accepted."""
 
-    preflight: NodeCommands | None = None
-    status: NodeCommands | None = None
-    logs: NodeCommands | None = None
-    fetch: NodeCommands | None = None
-    stop: NodeCommands | None = None
-    rank_absence: NodeCommands | None = None
-    start_worker: CommandList | None = None
-    worker_check: CommandList | None = None
-    start_leader: CommandList | None = None
-    health_check: CommandList | None = None
-    rank_health: NodeCommands | None = None
-    health_endpoint: str | None = None
-    expected_served_model_id: str | None = None
+    preflight: NodeProbeCommands | None = None
+    status: NodeProbeCommands | None = None
+    logs: NodeProbeCommands | None = None
+    fetch_before: NodeProbeCommands | None = None
+    fetch: NodeMutationCommands | None = None
+    fetch_after: NodeProbeCommands | None = None
+    hold: NodeProbeCommands | None = None
+    stop: NodeMutationCommands | None = None
+    rank_absence: NodeProbeCommands | None = None
+    start_worker: MutationList | None = None
+    worker_readiness: ProbeList | None = None
+    start_leader: MutationList | None = None
+    rank_health: NodeProbeCommands | None = None
+    model_identity: ProbeList | None = None
     rollback_profile: str | None = None
 
     @model_validator(mode="after")
     def safe_tokenized_commands(self) -> "OperationPlan":
-        command_groups = (
-            self.start_worker,
-            self.worker_check,
-            self.start_leader,
-            self.health_check,
-        )
         node_groups = (
             self.preflight,
             self.status,
             self.logs,
+            self.fetch_before,
             self.fetch,
+            self.fetch_after,
+            self.hold,
             self.stop,
             self.rank_absence,
             self.rank_health,
         )
-        commands = [command for group in command_groups if group for command in group]
-        commands.extend(
-            command
-            for group in node_groups
-            if group
-            for node_commands in group.values()
-            for command in node_commands
-        )
-        for command in commands:
-            if not command or any(
-                not token or any(ord(char) < 32 or ord(char) == 127 for char in token)
-                for token in command
-            ):
-                raise ValueError("operation argv lists require safe, non-empty tokens")
         for group in node_groups:
             if group is not None and set(group) != {"node-0", "node-1"}:
                 raise ValueError("node operation commands require node-0 and node-1")
@@ -207,16 +211,17 @@ class OperationPlan(StrictModel):
             "preflight",
             "status",
             "logs",
+            "fetch_before",
             "fetch",
+            "fetch_after",
+            "hold",
             "stop",
             "rank_absence",
             "start_worker",
-            "worker_check",
+            "worker_readiness",
             "start_leader",
-            "health_check",
             "rank_health",
-            "health_endpoint",
-            "expected_served_model_id",
+            "model_identity",
             "rollback_profile",
         )
         return tuple(name for name in required if not getattr(self, name))
@@ -295,13 +300,6 @@ class Profile(StrictModel):
                     + ", ".join(missing)
                 )
         if self.operations is not None:
-            if self.operations.health_endpoint not in (None, self.health.endpoint):
-                raise ValueError("operation plan health endpoint does not match profile")
-            if self.operations.expected_served_model_id not in (
-                None,
-                self.health.served_model_name,
-            ):
-                raise ValueError("operation plan model identity does not match profile")
             if self.operations.rollback_profile not in (None, self.rollback_target):
                 raise ValueError("operation plan rollback reference does not match profile")
         if self.topology.tensor_parallel != self.serving.tensor_parallel:
@@ -344,3 +342,39 @@ def load_profile(path: Path) -> Profile:
 def validate_profile(path: Path) -> Profile:
     """Load and validate a profile, returning its typed representation."""
     return load_profile(path)
+
+
+def load_profile_secure(path: Path, allowed_root: Path) -> Profile:
+    """Load a profile once without following symlinks inside an allowed root."""
+    root = allowed_root.resolve(strict=True)
+    if not path.is_absolute() or path.is_symlink():
+        raise ProfileError("profile path must be absolute and not a symlink")
+    resolved = path.resolve(strict=True)
+    if not resolved.is_relative_to(root):
+        raise ProfileError("profile path is outside the allowed root")
+    try:
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError as exc:
+        raise ProfileError("profile could not be opened safely") from exc
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid():
+            raise ProfileError("profile owner/type is unsafe")
+        chunks: list[bytes] = []
+        size = 0
+        while True:
+            chunk = os.read(descriptor, 64 * 1024)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > 1024 * 1024:
+                raise ProfileError("profile exceeds the size limit")
+            chunks.append(chunk)
+        raw = yaml.safe_load(b"".join(chunks).decode("utf-8"))
+        if not isinstance(raw, dict):
+            raise ProfileError("profile root must be a mapping")
+        return Profile.model_validate(raw)
+    except (UnicodeDecodeError, yaml.YAMLError, ValidationError) as exc:
+        raise ProfileError(f"invalid secure profile: {exc}") from exc
+    finally:
+        os.close(descriptor)

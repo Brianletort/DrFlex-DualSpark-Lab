@@ -2,11 +2,25 @@
 
 import hashlib
 import json
-import re
+import os
+import time
+import urllib.request
+import uuid
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Never
+from typing import Never, Protocol
 
+from pydantic import BaseModel, ConfigDict, ValidationError
+
+from .commands import (
+    ProbeCommand,
+    ProbeError,
+    ProbeKind,
+    ProbeResult,
+    RoceProbe,
+    parse_probe_output,
+)
 from .executor import (
     CommandReceipt,
     CommandRequest,
@@ -15,7 +29,15 @@ from .executor import (
     SubprocessExecutor,
 )
 from .inventory import Inventory, NodeRef
-from .profiles import CommandList, NodeCommands, OperationPlan, Profile
+from .profiles import (
+    MutationList,
+    NodeMutationCommands,
+    NodeProbeCommands,
+    OperationPlan,
+    ProbeList,
+    Profile,
+    load_profile_secure,
+)
 from .state import (
     LifecycleState,
     OperationLock,
@@ -25,12 +47,47 @@ from .state import (
     transition_state,
 )
 
+_NODE_REFS: tuple[NodeRef, NodeRef] = ("node-0", "node-1")
+
 
 class LifecycleError(RuntimeError):
-    """Raised when a safety gate or lifecycle command fails."""
+    """Raised when a safety gate or lifecycle operation fails."""
 
 
-_NODE_REFS: tuple[NodeRef, NodeRef] = ("node-0", "node-1")
+class HttpProbeResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    status_code: int
+    body: bytes
+
+
+class HttpProbe(Protocol):
+    def get(self, url: str, *, timeout: float) -> HttpProbeResponse:
+        """Return one bounded HTTP health response."""
+
+
+class UrllibHttpProbe:
+    """Small production HTTP probe with a fixed response limit."""
+
+    def get(self, url: str, *, timeout: float) -> HttpProbeResponse:
+        with urllib.request.urlopen(url, timeout=timeout) as response:
+            body = response.read(64 * 1024 + 1)
+            if len(body) > 64 * 1024:
+                raise LifecycleError("HTTP health response exceeded size limit")
+            return HttpProbeResponse(status_code=response.status, body=body)
+
+
+class HealthBody(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    model_id: str
+
+
+class FetchManifest(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    receipt_id: str
+    command_count: int
 
 
 def profile_digest(profile: Profile) -> str:
@@ -39,7 +96,7 @@ def profile_digest(profile: Profile) -> str:
 
 
 class Orchestrator:
-    """Execute a profile plan through explicit fail-closed state transitions."""
+    """Execute typed profile operations through persisted legal transitions."""
 
     def __init__(
         self,
@@ -47,11 +104,14 @@ class Orchestrator:
         profile: Profile,
         *,
         executor: Executor | None = None,
-        profile_ref: str = "profile.yaml",
+        http_probe: HttpProbe | None = None,
+        profile_ref: str | Path | None = None,
+        clock: Callable[[], datetime] | None = None,
+        sleeper: Callable[[float], None] = time.sleep,
     ) -> None:
         self.inventory = inventory
         self.profile = profile
-        self.profile_ref = profile_ref
+        self.profile_path = self._canonical_profile_path(profile_ref)
         self.state_store = StateStore(inventory.state_directory)
         self.executor = executor or SubprocessExecutor(
             ssh_executable=inventory.ssh_executable,
@@ -60,15 +120,38 @@ class Orchestrator:
             sensitive_values=inventory.sensitive_values,
             artifact_directory=inventory.artifact_directory,
         )
-        self._receipts: list[CommandReceipt] = []
+        self.http_probe = http_probe or UrllibHttpProbe()
+        self.clock = clock or (lambda: datetime.now(UTC))
+        self.sleeper = sleeper
+        self._receipts: list[dict[str, object]] = []
         self._current: LifecycleState | None = None
+        self._mutation_started = False
+
+    def _canonical_profile_path(self, profile_ref: str | Path | None) -> Path:
+        root = self.inventory.allowed_profile_root.resolve(strict=False)
+        candidate = Path(profile_ref) if profile_ref is not None else root / "profile.yaml"
+        if not candidate.is_absolute():
+            candidate = root / candidate
+        if candidate.is_symlink():
+            raise LifecycleError("profile path must not be a symlink")
+        resolved = candidate.resolve(strict=False)
+        if not resolved.is_relative_to(root):
+            raise LifecycleError("profile path is outside the allowed profile root")
+        return resolved
 
     def _plan(self, *, immutable: bool = False) -> OperationPlan:
         if immutable and self.profile.status == "draft":
             raise LifecycleError("draft profiles cannot be executed")
         if self.profile.operations is None:
-            raise LifecycleError("profile has no operation plan")
+            raise LifecycleError("profile has no typed operation plan")
         return self.profile.operations
+
+    def _verify_profile_file(self) -> None:
+        loaded = load_profile_secure(
+            self.profile_path, self.inventory.allowed_profile_root
+        )
+        if profile_digest(loaded) != profile_digest(self.profile):
+            raise LifecycleError("profile content changed or does not match loaded profile")
 
     def _request(self, node_ref: NodeRef, argv: tuple[str, ...]) -> CommandRequest:
         return CommandRequest(
@@ -77,259 +160,481 @@ class Orchestrator:
             argv=argv,
         )
 
-    def _run_commands(
-        self, node_ref: NodeRef, commands: CommandList, *, label: str
-    ) -> list[CommandReceipt]:
-        receipts: list[CommandReceipt] = []
-        for argv in commands:
-            receipt = self.executor.run_remote(self._request(node_ref, argv))
-            receipts.append(receipt)
-            self._receipts.append(receipt)
+    def _record(self, receipt: CommandReceipt) -> None:
+        self._receipts.append(receipt.model_dump(mode="json"))
+
+    def _run_probe(
+        self,
+        node_ref: NodeRef,
+        command: ProbeCommand,
+        *,
+        expected_model_id: str | None = None,
+        pin_evidence: bool = False,
+    ) -> ProbeResult:
+        receipt = self.executor.run_remote(self._request(node_ref, command.argv))
+        self._record(receipt)
+        if not receipt.succeeded:
+            raise LifecycleError(f"{command.kind} probe failed on {node_ref}")
+        try:
+            return parse_probe_output(
+                command.kind,
+                receipt.stdout,
+                expected_model_id=expected_model_id,
+                expected_revision=(
+                    self.profile.model.revision
+                    if pin_evidence or command.kind == "pin_evidence"
+                    else None
+                ),
+                expected_image_digest=(
+                    self.profile.runtime.image_digest
+                    if pin_evidence or command.kind == "pin_evidence"
+                    else None
+                ),
+            )
+        except ProbeError as exc:
+            raise LifecycleError(f"invalid {command.kind} evidence on {node_ref}") from exc
+
+    def _run_probe_list(
+        self,
+        node_ref: NodeRef,
+        commands: ProbeList,
+        *,
+        expected_model_id: str | None = None,
+        pin_evidence: bool = False,
+    ) -> list[tuple[ProbeKind, ProbeResult]]:
+        return [
+            (
+                command.kind,
+                self._run_probe(
+                    node_ref,
+                    command,
+                    expected_model_id=expected_model_id,
+                    pin_evidence=pin_evidence,
+                ),
+            )
+            for command in commands
+        ]
+
+    def _run_probe_nodes(
+        self,
+        commands: NodeProbeCommands,
+        *,
+        expected_model_id: str | None = None,
+        pin_evidence: bool = False,
+    ) -> dict[NodeRef, list[tuple[ProbeKind, ProbeResult]]]:
+        return {
+            node_ref: self._run_probe_list(
+                node_ref,
+                commands[node_ref],
+                expected_model_id=expected_model_id,
+                pin_evidence=pin_evidence,
+            )
+            for node_ref in _NODE_REFS
+        }
+
+    def _run_mutation_list(
+        self, node_ref: NodeRef, commands: MutationList, *, label: str
+    ) -> None:
+        for command in commands:
+            receipt = self.executor.run_remote(self._request(node_ref, command.argv))
+            self._record(receipt)
             if not receipt.succeeded:
                 raise LifecycleError(f"{label} failed on {node_ref}")
-        return receipts
 
-    def _run_nodes(self, commands: NodeCommands, *, label: str) -> list[CommandReceipt]:
-        receipts: list[CommandReceipt] = []
-        for node_ref in ("node-0", "node-1"):
-            receipts.extend(self._run_commands(node_ref, commands[node_ref], label=label))
-        return receipts
-
-    def _new_state(self, state: StateName) -> LifecycleState:
-        previous = self.state_store.read()
-        revision = previous.revision + 1 if previous is not None else 0
-        rollback_profile = None
-        rollback_digest = None
-        if previous is not None:
-            if previous.state == "healthy" and previous.active_profile is not None:
-                rollback_profile = previous.active_profile
-                rollback_digest = previous.active_profile_digest
-            else:
-                rollback_profile = previous.rollback_profile
-                rollback_digest = previous.rollback_profile_digest
-        created = LifecycleState.new(
-            state=state,
-            target_profile=self.profile_ref,
-            rollback_profile=rollback_profile,
-            rollback_profile_digest=rollback_digest,
-        )
-        return created.model_copy(update={"revision": revision})
+    def _run_mutation_nodes(
+        self, commands: NodeMutationCommands, *, label: str
+    ) -> None:
+        for node_ref in _NODE_REFS:
+            self._run_mutation_list(node_ref, commands[node_ref], label=label)
 
     def _persist(self, state: LifecycleState) -> LifecycleState:
-        with_receipts = state.model_copy(
-            update={
-                "receipts": tuple(receipt.model_dump(mode="json") for receipt in self._receipts)
-            }
-        )
-        self.state_store.write(with_receipts)
-        self._current = with_receipts
-        return with_receipts
+        persisted = state.model_copy(update={"receipts": tuple(self._receipts)})
+        self.state_store.write(persisted)
+        self._current = persisted
+        return persisted
 
     def _transition(self, target: StateName) -> LifecycleState:
         if self._current is None:
             raise StateError("lifecycle state was not initialized")
         return self._persist(transition_state(self._current, target))
 
-    def _fail(self, message: str) -> Never:
-        if self._current is not None and self._current.state not in ("healthy", "failed"):
-            failed = transition_state(self._current, "failed").model_copy(
-                update={"failure": message, "hold_preserved": True}
-            )
-            self._persist(failed)
-        raise LifecycleError(message)
+    def _check_hold(self, plan: OperationPlan) -> None:
+        if plan.hold is None:
+            raise LifecycleError("typed hold probes are missing")
+        self._run_probe_nodes(plan.hold)
+
+    def _best_effort_failed(self, exc: BaseException) -> None:
+        if not self._mutation_started or self._current is None:
+            return
+        try:
+            if self._current.state != "failed":
+                failed = transition_state(self._current, "failed").model_copy(
+                    update={
+                        "failure": self._safe_error(exc),
+                        "hold_preserved": True,
+                    }
+                )
+                self._persist(failed)
+        except BaseException:
+            pass
+
+    def _raise_failure(self, exc: BaseException) -> Never:
+        self._best_effort_failed(exc)
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise exc
+        if isinstance(exc, LifecycleError):
+            raise exc
+        raise LifecycleError(f"operation failed: {self._safe_error(exc)}") from exc
+
+    def _safe_error(self, exc: BaseException) -> str:
+        message = f"{type(exc).__name__}: {exc}"
+        values: set[str] = set(self.inventory.sensitive_values)
+        for value in tuple(values):
+            if "@" in value:
+                values.update(value.rsplit("@", 1))
+        for value in sorted(values, key=len, reverse=True):
+            message = message.replace(value, "[REDACTED]")
+        return message
 
     def preflight(self) -> LifecycleState:
-        """Run the complete read-only preflight plan and persist its receipt."""
+        """Run strict read-only probes and persist a short-lived receipt."""
         plan = self._plan()
         assert plan.preflight is not None
-        operation_id = LifecycleState.new(state="idle").operation_id
+        self._verify_profile_file()
+        current = self.state_store.read()
+        if current is not None and current.state in (
+            "stopping",
+            "starting_worker",
+            "starting_leader",
+            "verifying",
+            "failed",
+        ):
+            raise LifecycleError(
+                f"explicit operator recovery required from {current.state} state"
+            )
+        operation_id = uuid.uuid4().hex
         with OperationLock(
             self.inventory.state_directory / "operation.lock", operation_id=operation_id
         ):
-            self._current = self._persist(self._new_state("idle"))
+            current = self.state_store.read()
+            if current is not None and current.state in (
+                "stopping",
+                "starting_worker",
+                "starting_leader",
+                "verifying",
+                "failed",
+            ):
+                raise LifecycleError(
+                    f"explicit operator recovery required from {current.state} state"
+                )
+            revision = current.revision + 1 if current is not None else 0
+            rollback_profile = current.rollback_profile if current is not None else None
+            rollback_digest = (
+                current.rollback_profile_digest if current is not None else None
+            )
+            if current is not None and current.state == "healthy":
+                rollback_profile = current.active_profile
+                rollback_digest = current.active_profile_digest
+            initial = LifecycleState.new(
+                state="idle",
+                target_profile=str(self.profile_path),
+                target_profile_digest=profile_digest(self.profile),
+                inventory_digest=self.inventory.digest,
+                rollback_profile=rollback_profile,
+                rollback_profile_digest=rollback_digest,
+            ).model_copy(update={"revision": revision})
+            self._current = self._persist(initial)
             try:
-                for node_ref in ("node-0", "node-1"):
-                    receipts = self._run_commands(
-                        node_ref, plan.preflight[node_ref], label="preflight"
+                results = self._run_probe_nodes(plan.preflight)
+                required = {
+                    "architecture",
+                    "roce",
+                    "disk",
+                    "memory",
+                    "hold",
+                    "rank_presence",
+                    "model_identity",
+                    "pin_evidence",
+                }
+                for node_ref, evidence in results.items():
+                    kinds = {kind for kind, _ in evidence}
+                    if kinds != required:
+                        raise LifecycleError(
+                            f"preflight probe set incomplete on {node_ref}"
+                        )
+                    roce = next(
+                        result for kind, result in evidence if kind == "roce"
                     )
-                    if len(receipts) < 7:
-                        self._fail("preflight operation plan omitted required checks")
-                    outputs = [receipt.stdout for receipt in receipts]
-                    if self.inventory.expected_architecture not in outputs[0]:
-                        self._fail("preflight architecture check was not parseable")
-                    interfaces = self.inventory.nodes[node_ref].roce_interfaces
-                    if not all(interface in outputs[1] for interface in interfaces):
-                        self._fail("preflight RoCE interface check was not parseable")
-                    if re.search(r"\b[1-9]\d*\b", outputs[2]) is None:
-                        self._fail("preflight disk capacity was not parseable")
-                    if re.search(r"\b[1-9]\d*\b", outputs[3]) is None:
-                        self._fail("preflight memory capacity was not parseable")
-                    if not any(
-                        marker in outputs[4].lower() for marker in ("active", "present")
+                    assert isinstance(roce, RoceProbe)
+                    if set(roce.interfaces) != set(
+                        self.inventory.nodes[node_ref].roce_interfaces
                     ):
-                        self._fail("preflight hold check did not confirm an active hold")
-                    if not any(
-                        marker in outputs[5].lower()
-                        for marker in ("reachable", "open", "ok")
-                    ):
-                        self._fail("preflight ports or health endpoint were not reachable")
-                    if not outputs[6].strip():
-                        self._fail("preflight rank or model identity was not parseable")
+                        raise LifecycleError(f"RoCE interface mismatch on {node_ref}")
                 assert self._current is not None
                 preflighted = transition_state(self._current, "preflighted").model_copy(
                     update={
-                        "target_profile_digest": profile_digest(self.profile),
                         "hold_confirmed": True,
+                        "preflight_expires_at": self.clock()
+                        + timedelta(seconds=self.inventory.preflight_ttl_seconds),
                     }
                 )
                 return self._persist(preflighted)
-            except LifecycleError as exc:
-                self._fail(str(exc))
+            except BaseException as exc:
+                if self._current is not None and self._current.state == "idle":
+                    try:
+                        failed = transition_state(self._current, "failed").model_copy(
+                            update={
+                                "failure": self._safe_error(exc),
+                                "hold_preserved": True,
+                            }
+                        )
+                        self._persist(failed)
+                    except BaseException:
+                        pass
+                self._raise_failure(exc)
 
-    def fetch(self, *, execute: bool) -> tuple[CommandReceipt, ...]:
-        """Fetch immutable content without stopping either rank."""
+    def _consume_preflight(self) -> LifecycleState:
+        self._verify_profile_file()
+        current = self.state_store.read()
+        if (
+            current is None
+            or current.state != "preflighted"
+            or current.target_profile != str(self.profile_path)
+            or current.target_profile_digest != profile_digest(self.profile)
+            or current.inventory_digest != self.inventory.digest
+            or not current.hold_confirmed
+            or current.preflight_expires_at is None
+            or current.preflight_expires_at <= self.clock()
+        ):
+            raise LifecycleError(
+                "fresh matching profile/inventory preflight receipt is required"
+            )
+        self._current = current
+        self._receipts = list(current.receipts)
+        return current
+
+    def fetch(self, *, execute: bool) -> FetchManifest | None:
+        """Fetch immutable content and durably record exact pre/post pin evidence."""
         plan = self._plan(immutable=True)
         if not execute:
-            return ()
+            return None
+        assert plan.fetch_before is not None
         assert plan.fetch is not None
-        operation_id = LifecycleState.new(state="idle").operation_id
+        assert plan.fetch_after is not None
+        receipt_id = uuid.uuid4().hex
         with OperationLock(
-            self.inventory.state_directory / "operation.lock", operation_id=operation_id
+            self.inventory.state_directory / "operation.lock", operation_id=receipt_id
         ):
-            for node_ref in ("node-0", "node-1"):
-                receipts = self._run_commands(
-                    node_ref,
-                    plan.fetch[node_ref],
-                    label="fetch verification or transfer",
+            mutation_started = False
+            try:
+                before = self._run_probe_nodes(plan.fetch_before, pin_evidence=True)
+                mutation_started = True
+                self._run_mutation_nodes(plan.fetch, label="fetch")
+                after = self._run_probe_nodes(plan.fetch_after, pin_evidence=True)
+                self._write_manifest(
+                    receipt_id,
+                    "fetch",
+                    outcome="completed",
+                    evidence={
+                        "before": self._evidence_dump(before),
+                        "after": self._evidence_dump(after),
+                    },
                 )
-                pins = (self.profile.model.revision, self.profile.runtime.image_digest)
-                if len(receipts) < 3 or any(
-                    not all(pin in receipt.stdout for pin in pins)
-                    for receipt in (receipts[0], receipts[-1])
-                ):
-                    raise LifecycleError(
-                        f"fetch verification did not prove immutable pins on {node_ref}"
+            except BaseException as exc:
+                try:
+                    self._write_manifest(
+                        receipt_id,
+                        "fetch",
+                        outcome="failed",
+                        evidence={
+                            "mutation_started": mutation_started,
+                            "error_type": type(exc).__name__,
+                        },
                     )
-        return tuple(self._receipts)
+                except BaseException:
+                    pass
+                raise
+        return FetchManifest(receipt_id=receipt_id, command_count=len(self._receipts))
 
-    def activate(
+    @staticmethod
+    def _evidence_dump(
+        evidence: dict[NodeRef, list[tuple[ProbeKind, ProbeResult]]],
+    ) -> dict[str, list[dict[str, object]]]:
+        return {
+            node: [
+                {"kind": kind, "value": result.model_dump(mode="json")}
+                for kind, result in results
+            ]
+            for node, results in evidence.items()
+        }
+
+    def _write_manifest(
         self,
+        receipt_id: str,
+        operation: str,
         *,
-        execute: bool,
-        preflight_ok: bool | None = None,
-        hold_active: bool,
-    ) -> LifecycleState:
-        """Stop both ranks, then start worker and leader behind all safety gates."""
+        outcome: str = "completed",
+        evidence: dict[str, object] | None = None,
+    ) -> None:
+        path = self.inventory.artifact_directory / f"{receipt_id}.manifest.json"
+        descriptor = os.open(
+            path,
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            json.dump(
+                {
+                    "schema_version": "1",
+                    "receipt_id": receipt_id,
+                    "operation": operation,
+                    "outcome": outcome,
+                    "profile_digest": profile_digest(self.profile),
+                    "inventory_digest": self.inventory.digest,
+                    "evidence": evidence or {},
+                    "receipts": self._receipts,
+                },
+                stream,
+                sort_keys=True,
+            )
+            stream.flush()
+            os.fsync(stream.fileno())
+        parent = os.open(self.inventory.artifact_directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(parent)
+        finally:
+            os.close(parent)
+
+    def activate(self, *, execute: bool) -> LifecycleState:
+        """Consume preflight and perform worker-first activation."""
         plan = self._plan(immutable=True)
         if not execute:
             return LifecycleState.new(state="idle")
-        if preflight_ok is False:
-            raise LifecycleError("successful compatible preflight receipt is required")
-        previous = self.state_store.read()
-        compatible = (
-            previous is not None
-            and previous.state == "preflighted"
-            and previous.target_profile == self.profile_ref
-            and previous.target_profile_digest == profile_digest(self.profile)
-            and previous.hold_confirmed
-        )
-        if not compatible:
-            raise LifecycleError("successful compatible preflight receipt is required")
-        if not hold_active:
-            raise LifecycleError("active remote HA hold is required")
-
-        operation_id = LifecycleState.new(state="idle").operation_id
+        self._consume_preflight()
+        operation_id = self._current.operation_id if self._current else uuid.uuid4().hex
         with OperationLock(
             self.inventory.state_directory / "operation.lock", operation_id=operation_id
         ):
-            self._current = self._persist(self._new_state("preflighted"))
+            self._consume_preflight()
             try:
                 assert plan.status is not None
                 assert plan.logs is not None
                 assert plan.stop is not None
                 assert plan.rank_absence is not None
                 assert plan.start_worker is not None
-                assert plan.worker_check is not None
+                assert plan.worker_readiness is not None
                 assert plan.start_leader is not None
-                assert plan.health_check is not None
                 assert plan.rank_health is not None
-                self._run_nodes(plan.status, label="status capture")
-                self._run_nodes(plan.logs, label="log capture")
+                assert plan.model_identity is not None
+                self._run_probe_nodes(plan.status)
+                self._run_probe_nodes(plan.logs)
+                self._check_hold(plan)
                 self._transition("stopping")
-                self._run_nodes(plan.stop, label="stop")
-                self._run_nodes(plan.rank_absence, label="incomplete stop")
+                self._mutation_started = True
+                self._run_mutation_nodes(plan.stop, label="stop")
+                self._run_probe_nodes(plan.rank_absence)
+                self._check_hold(plan)
                 self._transition("stopped")
                 self._transition("starting_worker")
-                worker_ref = self.profile.launch.rank_0.node_ref
-                self._run_commands(worker_ref, plan.start_worker, label="worker start")
-                self._run_commands(worker_ref, plan.worker_check, label="worker verification")
+                worker = self.profile.launch.rank_0.node_ref
+                self._run_mutation_list(worker, plan.start_worker, label="worker start")
+                self._run_probe_list(worker, plan.worker_readiness)
+                self._check_hold(plan)
                 self._transition("starting_leader")
-                leader_ref = self.profile.launch.rank_1.node_ref
-                self._run_commands(leader_ref, plan.start_leader, label="leader start")
+                leader = self.profile.launch.rank_1.node_ref
+                self._run_mutation_list(leader, plan.start_leader, label="leader start")
+                self._check_hold(plan)
                 self._transition("verifying")
-                health = self._run_commands(
-                    leader_ref, plan.health_check, label="model health verification"
+                self._poll_health()
+                self._run_probe_nodes(plan.rank_health)
+                self._run_probe_list(
+                    leader,
+                    plan.model_identity,
+                    expected_model_id=self.profile.health.served_model_name,
                 )
-                expected = plan.expected_served_model_id or ""
-                if expected and not any(expected in receipt.stdout for receipt in health):
-                    self._fail("model identity mismatch")
-                self._run_nodes(plan.rank_health, label="rank health verification")
+                self._check_hold(plan)
                 assert self._current is not None
                 healthy = transition_state(self._current, "healthy").model_copy(
                     update={
-                        "active_profile": self.profile_ref,
+                        "active_profile": str(self.profile_path),
                         "active_profile_digest": profile_digest(self.profile),
                     }
                 )
-                return self._persist(healthy)
-            except LifecycleError as exc:
-                self._fail(str(exc))
+                result = self._persist(healthy)
+                self._write_manifest(result.operation_id, "activate")
+                return result
+            except BaseException as exc:
+                self._raise_failure(exc)
 
-    def stop(self, *, execute: bool, hold_active: bool) -> LifecycleState:
-        """Stop both ranks only while the HA hold is active."""
+    def _poll_health(self) -> None:
+        endpoint = self.profile.health.endpoint
+        url = self.inventory.api_base_url.rstrip("/") + endpoint
+        expected_model = self.profile.health.served_model_name
+        last_error: BaseException = LifecycleError("health was not attempted")
+        for attempt in range(self.inventory.health_poll_attempts):
+            try:
+                response = self.http_probe.get(
+                    url, timeout=self.inventory.command_timeout_seconds
+                )
+                if response.status_code != self.profile.health.expected_status:
+                    raise LifecycleError("HTTP health status mismatch")
+                body = HealthBody.model_validate_json(response.body)
+                if body.model_id != expected_model:
+                    raise LifecycleError("HTTP served model identity mismatch")
+                self._receipts.append(
+                    {
+                        "kind": "http_health",
+                        "status_code": response.status_code,
+                        "model_id_match": True,
+                    }
+                )
+                return
+            except (OSError, ValueError, ValidationError, LifecycleError) as exc:
+                last_error = exc
+                if attempt + 1 < self.inventory.health_poll_attempts:
+                    self.sleeper(self.inventory.health_poll_interval_seconds)
+        raise LifecycleError(f"bounded HTTP health polling failed: {last_error}")
+
+    def stop(self, *, execute: bool) -> LifecycleState:
+        """Consume preflight, recheck hold, and stop both ranks."""
         plan = self._plan()
         if not execute:
             return LifecycleState.new(state="idle")
-        if not hold_active:
-            raise LifecycleError("active remote HA hold is required")
-        previous = self.state_store.read()
-        compatible = (
-            previous is not None
-            and previous.state == "preflighted"
-            and previous.target_profile == self.profile_ref
-            and previous.target_profile_digest == profile_digest(self.profile)
-            and previous.hold_confirmed
-        )
-        if not compatible:
-            raise LifecycleError("successful compatible preflight receipt is required")
-        assert plan.stop is not None
-        assert plan.rank_absence is not None
-        operation_id = LifecycleState.new(state="idle").operation_id
+        self._consume_preflight()
+        operation_id = self._current.operation_id if self._current else uuid.uuid4().hex
         with OperationLock(
             self.inventory.state_directory / "operation.lock", operation_id=operation_id
         ):
-            self._current = self._persist(self._new_state("preflighted"))
+            self._consume_preflight()
             try:
+                assert plan.stop is not None
+                assert plan.rank_absence is not None
+                self._check_hold(plan)
                 self._transition("stopping")
-                self._run_nodes(plan.stop, label="stop")
-                self._run_nodes(plan.rank_absence, label="partial stop")
+                self._mutation_started = True
+                self._run_mutation_nodes(plan.stop, label="stop")
+                self._run_probe_nodes(plan.rank_absence)
+                self._check_hold(plan)
                 return self._transition("stopped")
-            except LifecycleError as exc:
-                self._fail(str(exc))
+            except BaseException as exc:
+                self._raise_failure(exc)
 
-    def status(self) -> tuple[CommandReceipt, ...]:
+    def status(self) -> tuple[dict[str, object], ...]:
         plan = self._plan()
         assert plan.status is not None
-        self._run_nodes(plan.status, label="status")
+        self._run_probe_nodes(plan.status)
         return tuple(self._receipts)
 
-    def logs(self, rank: NodeRef | None = None) -> tuple[CommandReceipt, ...]:
+    def logs(self, rank: NodeRef | None = None) -> tuple[dict[str, object], ...]:
         plan = self._plan()
         assert plan.logs is not None
         if rank is None:
-            self._run_nodes(plan.logs, label="logs")
+            self._run_probe_nodes(plan.logs)
         else:
-            self._run_commands(rank, plan.logs[rank], label="logs")
+            self._run_probe_list(rank, plan.logs[rank])
         return tuple(self._receipts)
 
     def rollback(
@@ -337,16 +642,17 @@ class Orchestrator:
         *,
         execute: bool,
         profile_loader: Callable[[Path], Profile],
-        hold_active: bool = True,
     ) -> LifecycleState:
-        """Resolve an unchanged healthy profile and activate it through the same gates."""
+        """Resolve an unchanged canonical rollback profile and activate it."""
         if not execute:
             return LifecycleState.new(state="idle")
         current = self.state_store.read()
         if current is None or current.rollback_profile is None:
             raise LifecycleError("no last known healthy rollback target")
-        target_path = Path(current.rollback_profile)
-        target = profile_loader(target_path)
+        path = Path(current.rollback_profile)
+        if path.is_symlink() or not path.is_absolute():
+            raise LifecycleError("rollback target path is unsafe")
+        target = profile_loader(path)
         if target.status == "draft":
             raise LifecycleError("draft rollback target is forbidden")
         if current.rollback_profile_digest != profile_digest(target):
@@ -355,75 +661,82 @@ class Orchestrator:
             self.inventory,
             target,
             executor=self.executor,
-            profile_ref=current.rollback_profile,
+            http_probe=self.http_probe,
+            profile_ref=path,
+            clock=self.clock,
+            sleeper=self.sleeper,
         )
         rollback.preflight()
-        return rollback.activate(
-            execute=True,
-            preflight_ok=None,
-            hold_active=hold_active,
-        )
+        return rollback.activate(execute=True)
 
 
 def ordered_plan(profile: Profile, action: str) -> tuple[str, ...]:
-    """Render a redacted, target-free ordered dry-run plan."""
+    """Render exact target-free typed dry-run commands."""
     if profile.operations is None:
-        raise LifecycleError("profile has no operation plan")
+        raise LifecycleError("profile has no typed operation plan")
     plan = profile.operations
-    dry_executor = DryRunExecutor()
+    dry = DryRunExecutor()
 
-    def render(node_ref: NodeRef, commands: CommandList, label: str) -> list[str]:
-        rendered: list[str] = []
-        for argv in commands:
-            receipt = dry_executor.run_remote(
-                CommandRequest(node_ref=node_ref, argv=argv)
-            )
-            rendered.append(
-                f"{label} {node_ref} argv={json.dumps(list(argv))} "
-                f"fingerprint={receipt.argv_fingerprint}"
-            )
-        return rendered
+    def render_probe(node: NodeRef, commands: ProbeList, label: str) -> list[str]:
+        return [
+            _dry_line(dry, node, command.argv, f"{label}:{command.kind}")
+            for command in commands
+        ]
 
-    def render_nodes(commands: NodeCommands, label: str) -> list[str]:
+    def render_mutation(node: NodeRef, commands: MutationList, label: str) -> list[str]:
+        return [_dry_line(dry, node, command.argv, label) for command in commands]
+
+    def probe_nodes(commands: NodeProbeCommands, label: str) -> list[str]:
         return [
             line
-            for node_ref in _NODE_REFS
-            for line in render(node_ref, commands[node_ref], label)
+            for node in _NODE_REFS
+            for line in render_probe(node, commands[node], label)
+        ]
+
+    def mutation_nodes(commands: NodeMutationCommands, label: str) -> list[str]:
+        return [
+            line
+            for node in _NODE_REFS
+            for line in render_mutation(node, commands[node], label)
         ]
 
     lines: list[str] = []
     if action == "fetch":
-        assert plan.fetch is not None
-        lines.extend(("gate: immutable qualified/promoted profile", "gate: ranks remain running"))
-        lines.extend(render_nodes(plan.fetch, "verify/fetch"))
-    elif action == "stop":
-        assert plan.stop is not None
-        assert plan.rank_absence is not None
-        lines.append("gate: active remote HA hold")
-        lines.extend(render_nodes(plan.stop, "stop"))
-        lines.extend(render_nodes(plan.rank_absence, "verify absent"))
-    elif action == "activate":
-        assert plan.status is not None
-        assert plan.logs is not None
-        assert plan.stop is not None
-        assert plan.rank_absence is not None
-        assert plan.start_worker is not None
-        assert plan.worker_check is not None
-        assert plan.start_leader is not None
-        assert plan.health_check is not None
-        assert plan.rank_health is not None
-        lines.extend(("gate: compatible preflight receipt", "gate: active remote HA hold"))
-        lines.extend(render_nodes(plan.status, "capture status"))
-        lines.extend(render_nodes(plan.logs, "capture logs"))
-        lines.extend(render_nodes(plan.stop, "stop"))
-        lines.extend(render_nodes(plan.rank_absence, "verify absent"))
-        worker_ref = profile.launch.rank_0.node_ref
-        leader_ref = profile.launch.rank_1.node_ref
-        lines.extend(render(worker_ref, plan.start_worker, "start worker"))
-        lines.extend(render(worker_ref, plan.worker_check, "verify worker"))
-        lines.extend(render(leader_ref, plan.start_leader, "start leader"))
-        lines.extend(render(leader_ref, plan.health_check, "verify model"))
-        lines.extend(render_nodes(plan.rank_health, "verify rank"))
+        assert plan.fetch_before and plan.fetch and plan.fetch_after
+        lines.append("gate: immutable qualified/promoted profile")
+        lines.extend(probe_nodes(plan.fetch_before, "pin-before"))
+        lines.extend(mutation_nodes(plan.fetch, "fetch"))
+        lines.extend(probe_nodes(plan.fetch_after, "pin-after"))
+    elif action in ("stop", "activate"):
+        assert plan.hold and plan.stop and plan.rank_absence
+        lines.append("gate: fresh matching profile/inventory preflight receipt")
+        lines.extend(probe_nodes(plan.hold, "fresh-hold"))
+        lines.extend(mutation_nodes(plan.stop, "stop"))
+        lines.extend(probe_nodes(plan.rank_absence, "rank-absence"))
+        if action == "activate":
+            assert plan.start_worker and plan.worker_readiness
+            assert plan.start_leader and plan.rank_health and plan.model_identity
+            worker = profile.launch.rank_0.node_ref
+            leader = profile.launch.rank_1.node_ref
+            lines.extend(render_mutation(worker, plan.start_worker, "start-worker"))
+            lines.extend(render_probe(worker, plan.worker_readiness, "worker-ready"))
+            lines.extend(render_mutation(leader, plan.start_leader, "start-leader"))
+            lines.append("gate: bounded exact HTTP status/model health polling")
+            lines.extend(probe_nodes(plan.rank_health, "rank-health"))
+            lines.extend(render_probe(leader, plan.model_identity, "model-identity"))
     else:
         raise LifecycleError(f"unsupported dry-run action: {action}")
     return tuple(lines)
+
+
+def _dry_line(
+    executor: DryRunExecutor,
+    node_ref: NodeRef,
+    argv: tuple[str, ...],
+    label: str,
+) -> str:
+    receipt = executor.run_remote(CommandRequest(node_ref=node_ref, argv=argv))
+    return (
+        f"{label} {node_ref} argv={json.dumps(list(argv))} "
+        f"fingerprint={receipt.argv_fingerprint}"
+    )

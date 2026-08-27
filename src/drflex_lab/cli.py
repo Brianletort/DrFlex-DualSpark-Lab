@@ -7,11 +7,17 @@ from typing import Annotated
 
 import typer
 
-from .inventory import Inventory, InventoryError, NodeRef, load_inventory
-from .lifecycle import LifecycleError, Orchestrator, ordered_plan
+from .inventory import (
+    Inventory,
+    InventoryError,
+    NodeRef,
+    load_inventory,
+    load_inventory_layout,
+)
+from .lifecycle import LifecycleError, Orchestrator, ordered_plan, profile_digest
 from .profiles import Profile, ProfileError, validate_profile
 from .render import render_profile
-from .state import StateError, StateStore
+from .state import OperationLock, StateError, StateStore
 
 app = typer.Typer(no_args_is_help=True)
 profile_app = typer.Typer(no_args_is_help=True)
@@ -61,19 +67,12 @@ def _dry_run(action: str, profile_path: Path | None = None) -> None:
     typer.echo(f"DRY-RUN {action}: no processes, network, locks, state, or artifacts")
     typer.echo("safety gates and exact ordered plan:")
     phases: tuple[str, ...]
-    if action == "rollback":
-        phases = (
-            "resolve unchanged healthy rollback target",
-            "refuse draft, changed, unpinned, or missing target",
-            "apply activation safety gates",
-        )
-    else:
-        if profile_path is None:
-            raise typer.BadParameter("profile is required")
-        try:
-            phases = ordered_plan(validate_profile(profile_path), action)
-        except (ProfileError, LifecycleError) as exc:
-            _failure(exc)
+    if profile_path is None:
+        raise typer.BadParameter("profile is required")
+    try:
+        phases = ordered_plan(validate_profile(profile_path), action)
+    except (ProfileError, LifecycleError) as exc:
+        _failure(exc)
     for index, phase in enumerate(phases, start=1):
         typer.echo(f"{index}. {phase}")
 
@@ -122,7 +121,9 @@ def fetch(
         ).fetch(execute=True)
     except (LifecycleError, StateError) as exc:
         _failure(exc)
-    typer.echo(f"fetch complete: {len(receipts)} redacted receipts")
+    if receipts is None:
+        raise typer.Exit(code=1)
+    typer.echo(f"fetch complete: receipt {receipts.receipt_id}")
 
 
 @app.command("activate")
@@ -141,7 +142,7 @@ def activate(
     )
     try:
         orchestrator.preflight()
-        state = orchestrator.activate(execute=True, preflight_ok=None, hold_active=True)
+        state = orchestrator.activate(execute=True)
     except (LifecycleError, StateError) as exc:
         _failure(exc)
     typer.echo(f"healthy: operation {state.operation_id}")
@@ -163,7 +164,7 @@ def stop(
     )
     try:
         orchestrator.preflight()
-        state = orchestrator.stop(execute=True, hold_active=True)
+        state = orchestrator.stop(execute=True)
     except (LifecycleError, StateError) as exc:
         _failure(exc)
     typer.echo(f"stopped: operation {state.operation_id}")
@@ -174,7 +175,9 @@ def status(profile: Path, inventory: InventoryOption) -> None:
     """Read bounded status from both ranks without taking the operation lock."""
     loaded_profile, loaded_inventory = _inputs(profile, inventory)
     try:
-        receipts = Orchestrator(loaded_inventory, loaded_profile).status()
+        receipts = Orchestrator(
+            loaded_inventory, loaded_profile, profile_ref=profile
+        ).status()
     except (LifecycleError, StateError) as exc:
         _failure(exc)
     typer.echo(f"status: {len(receipts)} redacted receipts")
@@ -189,7 +192,9 @@ def logs(
     """Read bounded redacted logs without taking the operation lock."""
     loaded_profile, loaded_inventory = _inputs(profile, inventory)
     try:
-        receipts = Orchestrator(loaded_inventory, loaded_profile).logs(rank)
+        receipts = Orchestrator(
+            loaded_inventory, loaded_profile, profile_ref=profile
+        ).logs(rank)
     except (LifecycleError, StateError) as exc:
         _failure(exc)
     typer.echo(f"logs: {len(receipts)} redacted receipts")
@@ -202,7 +207,32 @@ def rollback(
 ) -> None:
     """Review rollback; execution resolves only trusted persisted state."""
     if not execute:
-        _dry_run("rollback")
+        try:
+            layout = load_inventory_layout(inventory, os.environ)
+            state = StateStore(layout.state_directory).read()
+            if state is None or state.rollback_profile is None:
+                raise LifecycleError("no rollback state or target")
+            target_path = Path(state.rollback_profile)
+            if (
+                not target_path.is_absolute()
+                or target_path.is_symlink()
+                or not target_path.is_relative_to(layout.allowed_profile_root)
+            ):
+                raise LifecycleError("rollback target path is unsafe")
+            target = validate_profile(target_path)
+            if target.status == "draft":
+                raise LifecycleError("draft rollback target is forbidden")
+            if state.rollback_profile_digest != profile_digest(target):
+                raise LifecycleError("rollback target changed since it was healthy")
+            typer.echo(
+                "DRY-RUN rollback: no environment resolution, network, locks, "
+                "artifacts, or writes"
+            )
+            typer.echo("safety gates and exact ordered target activation plan:")
+            for index, phase in enumerate(ordered_plan(target, "activate"), start=1):
+                typer.echo(f"{index}. {phase}")
+        except (InventoryError, ProfileError, LifecycleError, StateError) as exc:
+            _failure(exc)
         return
     try:
         loaded_inventory = load_inventory(inventory, os.environ)
@@ -218,6 +248,33 @@ def rollback(
     except (InventoryError, ProfileError, LifecycleError, StateError) as exc:
         _failure(exc)
     typer.echo(f"healthy rollback: operation {result.operation_id}")
+
+
+@app.command("recover")
+def recover(
+    inventory: InventoryOption,
+    acknowledge_unknown_rank_state: Annotated[
+        bool, typer.Option("--acknowledge-unknown-rank-state")
+    ] = False,
+) -> None:
+    """Explicitly acknowledge stale failed/in-progress local state."""
+    if not acknowledge_unknown_rank_state:
+        _failure(
+            StateError(
+                "--acknowledge-unknown-rank-state is required; verify ranks out of band"
+            )
+        )
+    try:
+        layout = load_inventory_layout(inventory, os.environ)
+        store = StateStore(layout.state_directory)
+        with OperationLock(
+            layout.state_directory / "operation.lock",
+            operation_id="operator-recovery",
+        ):
+            state = store.recover("unknown rank state explicitly acknowledged")
+    except (InventoryError, StateError) as exc:
+        _failure(exc)
+    typer.echo(f"recovered local state at revision {state.revision}; run preflight next")
 
 
 def main() -> None:
