@@ -47,6 +47,18 @@ def test_ds4_profile_contains_verified_provenance_and_serving_settings() -> None
         )
     )
     assert profile.runtime.active_build == "0.25.2.dev0+g752a3a504.d20260714"
+    assert profile.runtime.image == "ghcr.io/anemll/dspark-vllm-gx10:0.1.1"
+    assert profile.runtime.runtime_revision == "47503f8e38dadd4dededca798150db2619594fce"
+    assert profile.recipe.repository == (
+        "https://github.com/MiaAI-Lab/DeepSeek-v4-Flash-DSpark-2x-DGX-Spark"
+    )
+    assert profile.recipe.license == "MIT"
+    assert profile.health.served_model_name == "deepseek-v4-flash-0731"
+    assert profile.launch.rank_0.role == "worker"
+    assert profile.launch.rank_0.node_ref == "node-0"
+    assert profile.launch.rank_1.role == "leader"
+    assert profile.launch.rank_1.node_ref == "node-1"
+    assert profile.topology.launch_order == "worker-first/head-second"
     assert profile.serving.max_model_length == 1_048_576
     assert profile.serving.max_num_seqs == 6
     assert profile.serving.max_num_batched_tokens == 8_192
@@ -75,6 +87,30 @@ def test_ds4_profile_contains_verified_provenance_and_serving_settings() -> None
         "transport": "RoCE",
     }
     assert profile.qualification.rollback_verified is False
+
+
+def test_rollback_receipt_model_identity_must_match_profile(tmp_path: Path) -> None:
+    path = tmp_path / "qualified.yaml"
+    source = (PROFILE_DIR / "ds4-flash-0731.yaml").read_text()
+    source = source.replace("status: draft", "status: qualified")
+    source = source.replace("rollback_verified: false", "rollback_verified: true")
+    source = source.replace("rollback_receipt: null", RECEIPT_YAML)
+    path.write_text(source)
+    assert validate_profile(path).status == "qualified"
+    path.write_text(source.replace("model_id: deepseek-v4-flash-0731", "model_id: wrong"))
+    with pytest.raises(ProfileError, match="model identity"):
+        validate_profile(path)
+
+
+def test_rank_order_must_match_worker_first_head_second(tmp_path: Path) -> None:
+    path = tmp_path / "wrong-order.yaml"
+    source = (PROFILE_DIR / "ds4-flash-0731.yaml").read_text()
+    source = source.replace("role: worker", "role: TEMP", 1)
+    source = source.replace("role: leader", "role: worker", 1)
+    source = source.replace("role: TEMP", "role: leader", 1)
+    path.write_text(source)
+    with pytest.raises(ProfileError, match="rank ordering"):
+        validate_profile(path)
 
 
 def test_non_draft_profile_requires_completed_rollback_receipt(tmp_path: Path) -> None:
@@ -157,14 +193,18 @@ def test_ds4_evidence_is_machine_readable_and_sanitized() -> None:
 
 def test_public_artifacts_contain_no_private_identifiers() -> None:
     root = PROFILE_DIR.parents[0]
+    tracked = subprocess.run(
+        ["git", "ls-files"],
+        cwd=root,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.splitlines()
     paths = [
-        path
-        for path in root.rglob("*")
-        if path.is_file()
-        and (
-            path.parts[-1] in {"README.md", "OPERATIONS.md", "NOTICE"}
-            or any(part in {"profiles", "evidence", "THIRD_PARTY_LICENSES"} for part in path.parts)
-        )
+        root / name
+        for name in tracked
+        if Path(name).suffix in {".md", ".yaml", ".json"}
+        or Path(name).name in {"NOTICE", "LICENSE"}
     ]
     forbidden = re.compile(
         r"10\.(?:\d{1,3}\.){2}\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\."
@@ -173,6 +213,8 @@ def test_public_artifacts_contain_no_private_identifiers() -> None:
         re.IGNORECASE,
     )
     assert all(not forbidden.search(path.read_text()) for path in paths)
+    assert any(path.name == "SECURITY.md" for path in paths)
+    assert "DGX Spark" in (root / "README.md").read_text()
 
 
 def test_qualified_profile_rejects_unresolved_pins(tmp_path: Path) -> None:

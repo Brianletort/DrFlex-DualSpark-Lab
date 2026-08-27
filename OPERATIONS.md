@@ -24,8 +24,10 @@ immutable runtime source revision.
    `deepseek-v4-flash-0731`, and both ranks while the hold remains active.
 6. Remove the hold only after both ranks and the expected model identity are
    healthy, then hand control back to the service/watchdog.
-7. On any failed or timed-out check, retain the HA hold and escalate. Never
-   bypass the hold to force a start.
+7. Start the stack service/watchdog and verify its service and timer state,
+   health, expected model ID, and both ranks.
+8. If the transition fails, immediately restore the HA hold, stop the stack,
+   and escalate. Never bypass the hold to force a start.
 
 This is a procedure only; no rollback proof has been performed here.
 

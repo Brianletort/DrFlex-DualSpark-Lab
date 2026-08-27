@@ -135,6 +135,7 @@ class Launches(StrictModel):
 class HealthSpec(StrictModel):
     endpoint: str
     expected_status: int = Field(ge=100, le=599)
+    served_model_name: str | None = None
 
 
 class Profile(StrictModel):
@@ -179,6 +180,10 @@ class Profile(StrictModel):
                 raise ValueError(
                     f"completed rollback receipt required before {self.status} profile"
                 )
+            if receipt.model_id != self.health.served_model_name:
+                raise ValueError(
+                    "rollback receipt model identity does not match expected model identity"
+                )
             if not self.recipe.repository or not self.recipe.license:
                 raise ValueError(f"recipe provenance required before {self.status} profile")
             if not _IMMUTABLE_REVISION.fullmatch(self.recipe.revision or ""):
@@ -208,10 +213,15 @@ class Profile(StrictModel):
             raise ValueError("serving max_num_seqs must match concurrency")
         if (
             self.topology.nodes != 2
-            or {self.launch.rank_0.role, self.launch.rank_1.role} != {"leader", "worker"}
-            or {self.launch.rank_0.node_ref, self.launch.rank_1.node_ref} != {"node-0", "node-1"}
+            or self.topology.launch_order == "worker-first/head-second"
+            and (
+                self.launch.rank_0.role != "worker"
+                or self.launch.rank_0.node_ref != "node-0"
+                or self.launch.rank_1.role != "leader"
+                or self.launch.rank_1.node_ref != "node-1"
+            )
         ):
-            raise ValueError("topology must describe two nodes with one leader and one worker")
+            raise ValueError("topology rank ordering does not match launch order")
         return self
 
 

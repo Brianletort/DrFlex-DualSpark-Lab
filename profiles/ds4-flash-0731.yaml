@@ -49,6 +49,7 @@ launch:
 health:
   endpoint: /health
   expected_status: 200
+  served_model_name: deepseek-v4-flash-0731
 recipe:
   repository: https://github.com/MiaAI-Lab/DeepSeek-v4-Flash-DSpark-2x-DGX-Spark
   revision: a462a9e541c684b58c7f380bbd92c7d851557f31
