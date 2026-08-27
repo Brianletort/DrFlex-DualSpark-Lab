@@ -4,6 +4,9 @@ Profiles are reviewed and rendered sequentially. Qualification requires
 immutable model, image, runtime, and recipe pins, an explicit health
 expectation, and a completed rollback receipt. The DS4 profile stays draft
 until the live rollback gate is completed.
+The active vLLM build observed in the pinned image is
+`0.25.2.dev0+g752a3a504.d20260714`; this describes the capture and is not the
+immutable runtime source revision.
 
 ## DS4 rollback runbook
 
@@ -13,11 +16,15 @@ until the live rollback gate is completed.
    `<head-ssh-alias>` and `<worker-ssh-alias>`.
 3. Stop the service through the approved service control, then verify both rank
    containers are gone. If either rank remains, retain the HA hold and stop.
-4. Remove the hold only when the rollback target is ready to start.
-5. Start the rollback target and poll health at bounded intervals (for
-   example, no more than 30 attempts with a 10-second interval).
-6. Verify HTTP health, model ID `deepseek-v4-flash-0731`, and both ranks.
-7. Retain the HA hold and escalate on any failed or timed-out check. Never
+4. Because the system service skips startup while the hold exists, launch the
+   pinned recipe manually under the hold using `<pinned-recipe-path>` and
+   `<rollback-image-digest>`.
+5. Poll health at bounded intervals (for example, no more than 30 attempts
+   with a 10-second interval), and verify HTTP health, model ID
+   `deepseek-v4-flash-0731`, and both ranks while the hold remains active.
+6. Remove the hold only after both ranks and the expected model identity are
+   healthy, then hand control back to the service/watchdog.
+7. On any failed or timed-out check, retain the HA hold and escalate. Never
    bypass the hold to force a start.
 
 This is a procedure only; no rollback proof has been performed here.

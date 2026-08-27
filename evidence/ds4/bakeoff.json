@@ -2,13 +2,17 @@
   "model": "deepseek-ai/DeepSeek-V4-Flash-0731",
   "workload": "historical DS4 Flash 0731 bakeoff",
   "promoted": "A2",
+  "selection_policy": {
+    "eligible": "greedy lanes passing hard gates",
+    "ordering": ["lowest tools_p50_seconds", "highest decode_tok_per_second", "highest x4_aggregate_tok_per_second"]
+  },
   "results": {
-    "A0": {"status": "passed", "sampling": "greedy", "speculative_tokens": 7, "max_sequences": 6, "tools_p50_seconds": 1.1766, "decode_tok_per_second": 37.69, "x4_aggregate_tok_per_second": 74.31},
-    "A1": {"status": "passed", "sampling": "greedy", "speculative_tokens": 5, "max_sequences": 6, "tools_p50_seconds": 1.1298, "decode_tok_per_second": 37.46, "x4_aggregate_tok_per_second": 93.02},
-    "A2": {"status": "passed", "sampling": "greedy", "speculative_tokens": 6, "max_sequences": 6, "tools_p50_seconds": 1.088, "decode_tok_per_second": 39.65, "x4_aggregate_tok_per_second": 83.85, "promoted": true},
-    "B": {"status": "passed", "sampling": "probabilistic", "speculative_tokens": 5, "max_sequences": 6, "tools_p50_seconds": 1.1449, "decode_tok_per_second": 41.32, "x4_aggregate_tok_per_second": 85.25},
-    "S8": {"status": "passed", "sampling": "greedy", "speculative_tokens": 6, "max_sequences": 8, "tools_p50_seconds": 1.0956, "decode_tok_per_second": 37.6, "x4_aggregate_tok_per_second": 82.34},
-    "S12": {"status": "failed", "sampling": "greedy", "speculative_tokens": 6, "max_sequences": 12, "failure": "boot failed twice at shared-memory broadcast"}
+    "A0": {"status": "passed", "hard_gate_passed": true, "sampling": "greedy", "speculative_tokens": 7, "max_sequences": 6, "tools_p50_seconds": 1.1766, "decode_tok_per_second": 37.69, "x4_aggregate_tok_per_second": 74.31},
+    "A1": {"status": "passed", "hard_gate_passed": true, "sampling": "greedy", "speculative_tokens": 5, "max_sequences": 6, "tools_p50_seconds": 1.1298, "decode_tok_per_second": 37.46, "x4_aggregate_tok_per_second": 93.02},
+    "A2": {"status": "passed", "hard_gate_passed": true, "sampling": "greedy", "speculative_tokens": 6, "max_sequences": 6, "tools_p50_seconds": 1.088, "decode_tok_per_second": 39.65, "x4_aggregate_tok_per_second": 83.85, "promoted": true},
+    "B": {"status": "passed", "hard_gate_passed": true, "sampling": "probabilistic", "speculative_tokens": 5, "max_sequences": 6, "tools_p50_seconds": 1.1449, "decode_tok_per_second": 41.32, "x4_aggregate_tok_per_second": 85.25},
+    "S8": {"status": "passed", "hard_gate_passed": true, "sampling": "greedy", "speculative_tokens": 6, "max_sequences": 8, "tools_p50_seconds": 1.0956, "decode_tok_per_second": 37.6, "x4_aggregate_tok_per_second": 82.34},
+    "S12": {"status": "failed", "hard_gate_passed": false, "sampling": "greedy", "speculative_tokens": 6, "max_sequences": 12, "failure": "boot failed twice at shared-memory broadcast"}
   },
   "units": {
     "tools_p50_seconds": "seconds",
@@ -17,8 +21,9 @@
   },
   "long_context": {
     "status": "passed",
-    "needle_retrieval": ["32K", "128K"],
-    "code_lookup": ["32K", "128K"],
+    "hard_gate_passed": true,
+    "needle_retrieval": {"status": "passed", "contexts": ["32K", "128K"]},
+    "code_lookup": {"status": "passed", "contexts": ["32K", "128K"]},
     "prefill_ttft_seconds": {"4K": 14.55, "32K": 25.96, "128K": 98.45}
   }
 }

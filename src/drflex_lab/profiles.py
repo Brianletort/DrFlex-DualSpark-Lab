@@ -41,6 +41,7 @@ class RuntimeSpec(StrictModel):
     image: str
     image_digest: str
     runtime_revision: Revision
+    active_build: str | None = None
 
     @field_validator("image_digest")
     @classmethod
@@ -61,6 +62,13 @@ class RecipeSpec(StrictModel):
     repository: str | None = None
     revision: Revision | None = None
     license: str | None = None
+
+    @field_validator("revision")
+    @classmethod
+    def valid_revision(cls, value: Revision | None) -> Revision | None:
+        if value is not None and not _IMMUTABLE_REVISION.fullmatch(value):
+            raise ValueError("recipe revision must be a 40-character lowercase commit SHA")
+        return value
 
 
 class ServingSpec(StrictModel):
@@ -99,10 +107,18 @@ class TopologySpec(StrictModel):
     transport: str | None = None
 
 
+class RollbackReceipt(StrictModel):
+    receipt_id: str
+    completed: bool
+    ranks_healthy: bool
+    health_healthy: bool
+    model_id: str
+
+
 class QualificationSpec(StrictModel):
     live_evidence: str = "read_only"
     rollback_verified: bool = False
-    rollback_receipt: str | None = None
+    rollback_receipt: RollbackReceipt | None = None
 
 
 class LaunchSpec(StrictModel):
@@ -153,8 +169,20 @@ class Profile(StrictModel):
                 raise ValueError(f"unresolved pins prevent {self.status} profile: {details}")
             if not self.qualification.rollback_verified:
                 raise ValueError(f"rollback verification required before {self.status} profile")
+            receipt = self.qualification.rollback_receipt
+            if receipt is None or not (
+                receipt.completed
+                and receipt.ranks_healthy
+                and receipt.health_healthy
+                and receipt.model_id
+            ):
+                raise ValueError(
+                    f"completed rollback receipt required before {self.status} profile"
+                )
             if not self.recipe.repository or not self.recipe.license:
                 raise ValueError(f"recipe provenance required before {self.status} profile")
+            if not _IMMUTABLE_REVISION.fullmatch(self.recipe.revision or ""):
+                raise ValueError(f"immutable recipe revision required for {self.status} profile")
             mutable = [
                 label
                 for label, value in (
@@ -166,6 +194,24 @@ class Profile(StrictModel):
             if mutable:
                 details = ", ".join(mutable)
                 raise ValueError(f"immutable pins required for {self.status} profile: {details}")
+        if self.topology.tensor_parallel != self.serving.tensor_parallel:
+            raise ValueError("topology tensor_parallel must match serving tensor_parallel")
+        if (
+            self.serving.max_model_length is not None
+            and self.serving.max_model_length != self.serving.max_context
+        ):
+            raise ValueError("serving max_model_length must match max_context")
+        if (
+            self.serving.max_num_seqs is not None
+            and self.serving.max_num_seqs != self.serving.concurrency
+        ):
+            raise ValueError("serving max_num_seqs must match concurrency")
+        if (
+            self.topology.nodes != 2
+            or {self.launch.rank_0.role, self.launch.rank_1.role} != {"leader", "worker"}
+            or {self.launch.rank_0.node_ref, self.launch.rank_1.node_ref} != {"node-0", "node-1"}
+        ):
+            raise ValueError("topology must describe two nodes with one leader and one worker")
         return self
 
 
