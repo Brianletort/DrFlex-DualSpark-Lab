@@ -67,6 +67,46 @@ def test_secret_gate_requires_nonempty_scan_and_audited_false_finding(tmp_path: 
         check_scan(current, baseline)
 
 
+@pytest.mark.parametrize("bad_results", [{"x": {}}, {"x": "finding"}, {"x": None}])
+def test_secret_gate_rejects_non_list_or_non_string_current_results(
+    tmp_path: Path, bad_results: dict[object, object]
+) -> None:
+    current = tmp_path / "current.json"
+    baseline = tmp_path / "baseline.json"
+    baseline.write_text(json.dumps({"results": {}}))
+    current.write_text(json.dumps({"results": bad_results}))
+    with pytest.raises(SystemExit, match="current results"):
+        check_scan(current, baseline)
+
+
+@pytest.mark.parametrize(
+    "bad_finding",
+    [
+        {"type": "x"},
+        {"type": "x", "hashed_secret": "h"},
+        {"type": "x", "hashed_secret": "h", "line_number": "1"},
+    ],
+)
+def test_secret_gate_rejects_malformed_finding_records(
+    tmp_path: Path, bad_finding: dict[str, object]
+) -> None:
+    current = tmp_path / "current.json"
+    baseline = tmp_path / "baseline.json"
+    baseline.write_text(json.dumps({"results": {}}))
+    current.write_text(json.dumps({"results": {"x": [bad_finding]}}))
+    with pytest.raises(SystemExit, match="fingerprint"):
+        check_scan(current, baseline)
+
+
+def test_secret_gate_rejects_malformed_audited_baseline(tmp_path: Path) -> None:
+    current = tmp_path / "current.json"
+    baseline = tmp_path / "baseline.json"
+    current.write_text(json.dumps({"results": {}}))
+    baseline.write_text(json.dumps({"results": {"x": {"not": "a-list"}}}))
+    with pytest.raises(SystemExit, match="Invalid baseline results"):
+        check_scan(current, baseline)
+
+
 def test_ci_license_gate_uses_locked_environment_and_explicit_policy() -> None:
     workflow = WORKFLOW.read_text()
     assert "uv sync --locked --all-groups" in workflow

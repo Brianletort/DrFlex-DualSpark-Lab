@@ -18,9 +18,19 @@ def _load_scan(path: Path) -> dict[str, object]:
     return payload
 
 
-def _fingerprint(path: str, finding: object) -> tuple[object, ...]:
-    if not isinstance(finding, dict):
-        raise SystemExit("Invalid detect-secrets finding")
+def _fingerprint(path: str, finding: object, label: str) -> tuple[object, ...]:
+    if not isinstance(path, str) or not isinstance(finding, dict):
+        raise SystemExit(f"Invalid {label} fingerprint")
+    if (
+        not isinstance(finding.get("type"), str)
+        or not finding["type"]
+        or not isinstance(finding.get("hashed_secret"), str)
+        or not finding["hashed_secret"]
+        or not isinstance(finding.get("line_number"), int)
+        or isinstance(finding["line_number"], bool)
+        or finding["line_number"] < 1
+    ):
+        raise SystemExit(f"Invalid {label} fingerprint")
     return (
         path,
         finding.get("type"),
@@ -37,20 +47,29 @@ def check_scan(current_path: Path, baseline_path: Path) -> None:
     assert isinstance(baseline_results, dict)
     audited: set[tuple[object, ...]] = set()
     for path, findings in baseline_results.items():
+        if not isinstance(path, str):
+            raise SystemExit("Invalid baseline results: each path must be a string")
         if not isinstance(findings, list):
-            raise SystemExit("Invalid detect-secrets baseline findings")
+            raise SystemExit("Invalid baseline results: each path must map to a list")
         for finding in findings:
+            fingerprint = _fingerprint(path, finding, "baseline")
             if not isinstance(finding, dict) or finding.get("is_secret") is not False:
                 raise SystemExit(f"Unaudited baseline entry: {path}")
-            audited.add(_fingerprint(path, finding))
+            audited.add(fingerprint)
     current_results = current["results"]
     assert isinstance(current_results, dict)
+    for path, findings in current_results.items():
+        if not isinstance(path, str):
+            raise SystemExit("Invalid current results: each path must be a string")
+        if not isinstance(findings, list):
+            raise SystemExit("Invalid current results: each path must map to a list")
+        for finding in findings:
+            _fingerprint(path, finding, "current")
     new = [
         (path, finding)
         for path, findings in current_results.items()
-        if isinstance(findings, list)
         for finding in findings
-        if _fingerprint(path, finding) not in audited
+        if _fingerprint(path, finding, "current") not in audited
     ]
     if new:
         raise SystemExit(f"Unaudited detect-secrets findings: {new}")
