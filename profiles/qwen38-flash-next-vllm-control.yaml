@@ -1,0 +1,33 @@
+schema_version: "1"
+status: draft
+model:
+  name: Qwen3.8-Flash-Next
+  repository: example-public/qwen38-flash-next
+  revision: UNRESOLVED
+  quantization: FP8
+runtime:
+  engine: vllm
+  image: example-public/vllm
+  image_digest: UNRESOLVED
+  runtime_revision: UNRESOLVED
+serving:
+  tensor_parallel: 2
+  max_context: 32768
+  concurrency: 1
+  kv_dtype: auto
+  eager: false
+launch:
+  rank_0:
+    role: leader
+    node_ref: node-0
+    command_env:
+      PORT: "8000"
+  rank_1:
+    role: worker
+    node_ref: node-1
+    command_env:
+      PORT: "8000"
+health:
+  endpoint: /health
+  expected_status: 200
+rollback_target: null
