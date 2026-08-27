@@ -41,17 +41,25 @@ rollback_target: null
         validate_profile(path)
 
 
-@pytest.mark.parametrize("mutable_field", ["model", "runtime"])
-def test_qualified_profile_rejects_mutable_revisions(tmp_path: Path, mutable_field: str) -> None:
+def test_qualified_profile_rejects_mutable_model_revision(tmp_path: Path) -> None:
     path = tmp_path / "mutable.yaml"
     source = (PROFILE_DIR / "ds4-flash-0731.yaml").read_text()
     source = source.replace("status: draft", "status: qualified")
     source = source.replace("image_digest: UNRESOLVED", f"image_digest: sha256:{'a' * 64}")
+    source = source.replace("revision: UNRESOLVED", "revision: v1", 1)
+    source = source.replace("runtime_revision: UNRESOLVED", f"runtime_revision: {'a' * 40}")
+    path.write_text(source)
+    with pytest.raises(ProfileError, match="immutable"):
+        validate_profile(path)
+
+
+def test_qualified_profile_rejects_mutable_runtime_revision(tmp_path: Path) -> None:
+    path = tmp_path / "mutable-runtime.yaml"
+    source = (PROFILE_DIR / "ds4-flash-0731.yaml").read_text()
+    source = source.replace("status: draft", "status: qualified")
+    source = source.replace("image_digest: UNRESOLVED", f"image_digest: sha256:{'a' * 64}")
+    source = source.replace("revision: UNRESOLVED", f"revision: {'a' * 40}", 1)
     source = source.replace("runtime_revision: UNRESOLVED", "runtime_revision: v1")
-    if mutable_field == "model":
-        source = source.replace("revision: UNRESOLVED", "revision: v1", 1)
-    else:
-        source = source.replace("revision: UNRESOLVED", f"revision: {'a' * 40}", 1)
     path.write_text(source)
     with pytest.raises(ProfileError, match="immutable"):
         validate_profile(path)

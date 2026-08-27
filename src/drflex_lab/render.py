@@ -22,12 +22,12 @@ def render_profile(profile: Profile) -> str:
         )
         command = " ".join(
             [
+                "exec",
                 "env",
                 "--",
                 "MODEL_REPOSITORY=" + shlex.quote(profile.model.repository),
                 "MODEL_REVISION=" + shlex.quote(profile.model.revision),
                 safe_env,
-                "exec",
                 shlex.quote(profile.runtime.engine),
                 "--tensor-parallel",
                 str(profile.serving.tensor_parallel),

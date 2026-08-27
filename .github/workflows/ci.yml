@@ -33,20 +33,10 @@ jobs:
         run: |
           python -m pip install --disable-pip-version-check uv==0.8.3
           uv sync --locked --all-groups
-          git ls-files -z -- ':!tests/**' ':!.env.example' \
+          git ls-files -z \
             | xargs -0 uv run detect-secrets scan --force-use-all-plugins \
             > /tmp/secrets.json
-          python - <<'PY'
-          import json
-          from pathlib import Path
-          findings = {
-              path: secrets
-              for path, secrets in json.loads(Path("/tmp/secrets.json").read_text()).get("results", {}).items()
-              if secrets
-          }
-          if findings:
-              raise SystemExit(f"Potential secrets found in tracked files: {findings}")
-          PY
+          uv run python -m drflex_lab.security_gate /tmp/secrets.json
       - name: Review dependency licenses
         run: |
           uv run pip-licenses --from=mixed \
