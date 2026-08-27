@@ -3,6 +3,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 
 from drflex_lab.evidence import load_bakeoff, load_baseline
 from drflex_lab.profiles import ProfileError, load_profile, validate_profile
@@ -15,6 +16,147 @@ RECEIPT_YAML = """rollback_receipt:
     ranks_healthy: true
     health_healthy: true
     model_id: deepseek-v4-flash-0731"""
+
+
+def _probe(
+    kind: str, phase: str = "preflight", node: str = "node-0"
+) -> dict[str, object]:
+    argv = ["/opt/drflex/libexec/lab-probe", "--kind", kind, "--node", node]
+    if kind == "roce":
+        argv.extend(["--interface", "net0" if node == "node-0" else "net1"])
+    elif kind == "logs":
+        argv.extend(["--lines", "100"])
+    elif kind == "pin_evidence":
+        argv.extend(
+            [
+                "--revision",
+                "9e165c30e2704aec5d9d593cce3eebd58bbef1cb",
+                "--image-digest",
+                "sha256:a83948492cf13df455170fb42885f5ef4db54fefe0feff0f841ecbff464ac9d8",
+            ]
+        )
+    return {
+        "kind": kind,
+        "phase": phase,
+        "argv": argv,
+    }
+
+
+def qualified_source() -> str:
+    raw = yaml.safe_load((PROFILE_DIR / "ds4-flash-0731.yaml").read_text())
+    raw["status"] = "qualified"
+    raw["qualification"]["rollback_verified"] = True
+    raw["qualification"]["rollback_receipt"] = {
+        "receipt_id": "test",
+        "completed": True,
+        "ranks_healthy": True,
+        "health_healthy": True,
+        "model_id": "deepseek-v4-flash-0731",
+    }
+    raw["rollback_target"] = "rollback-target.yaml"
+    node_preflight = {
+        node: [
+            _probe(kind, node=node)
+            for kind in (
+                "architecture",
+                "roce",
+                "disk",
+                "memory",
+                "hold",
+                "rank_presence",
+                "model_identity",
+                "pin_evidence",
+            )
+        ]
+        for node in ("node-0", "node-1")
+    }
+    status = {
+        node: [
+            _probe("hold", "status", node),
+            _probe("rank_presence", "status", node),
+            _probe("rank_health", "status", node),
+            _probe("model_identity", "status", node),
+        ]
+        for node in ("node-0", "node-1")
+    }
+    pin = {
+        node: [_probe("pin_evidence", node=node)]
+        for node in ("node-0", "node-1")
+    }
+    raw["operations"] = {
+        "preflight": node_preflight,
+        "status": status,
+        "logs": {
+            node: [_probe("logs", "logs", node)]
+            for node in ("node-0", "node-1")
+        },
+        "fetch_before": pin,
+        "fetch": {
+            node: [
+                {
+                    "kind": "fetch",
+                    "argv": [
+                        "/opt/drflex/libexec/fetch-model",
+                        "--node",
+                        node,
+                        "--revision",
+                        "9e165c30e2704aec5d9d593cce3eebd58bbef1cb",
+                        "--image-digest",
+                        "sha256:a83948492cf13df455170fb42885f5ef4db54fefe0feff0f841ecbff464ac9d8",
+                    ],
+                }
+            ]
+            for node in ("node-0", "node-1")
+        },
+        "fetch_after": pin,
+        "hold": {
+            node: [_probe("hold", "status", node)]
+            for node in ("node-0", "node-1")
+        },
+        "stop": {
+            node: [
+                {
+                    "kind": "stop",
+                    "argv": ["/opt/drflex/libexec/stop-rank", "--node", node],
+                }
+            ]
+            for node in ("node-0", "node-1")
+        },
+        "rank_absence": {
+            node: [_probe("rank_absence", "status", node)]
+            for node in ("node-0", "node-1")
+        },
+        "start_worker": [
+            {
+                "kind": "start_worker",
+                "argv": [
+                    "/opt/drflex/libexec/start-worker",
+                    "--node",
+                    "node-0",
+                ],
+            }
+        ],
+        "worker_readiness": [
+            _probe("worker_readiness", "status", "node-0")
+        ],
+        "start_leader": [
+            {
+                "kind": "start_leader",
+                "argv": [
+                    "/opt/drflex/libexec/start-leader",
+                    "--node",
+                    "node-1",
+                ],
+            }
+        ],
+        "rank_health": {
+            node: [_probe("rank_health", "status", node)]
+            for node in ("node-0", "node-1")
+        },
+        "model_identity": [_probe("model_identity", "status", "node-1")],
+        "rollback_profile": "rollback-target.yaml",
+    }
+    return yaml.safe_dump(raw, sort_keys=False)
 
 
 def test_loads_valid_draft_profile() -> None:
@@ -91,10 +233,7 @@ def test_ds4_profile_contains_verified_provenance_and_serving_settings() -> None
 
 def test_rollback_receipt_model_identity_must_match_profile(tmp_path: Path) -> None:
     path = tmp_path / "qualified.yaml"
-    source = (PROFILE_DIR / "ds4-flash-0731.yaml").read_text()
-    source = source.replace("status: draft", "status: qualified")
-    source = source.replace("rollback_verified: false", "rollback_verified: true")
-    source = source.replace("rollback_receipt: null", RECEIPT_YAML)
+    source = qualified_source()
     path.write_text(source)
     assert validate_profile(path).status == "qualified"
     path.write_text(source.replace("model_id: deepseek-v4-flash-0731", "model_id: wrong"))
@@ -115,10 +254,7 @@ def test_rank_order_must_match_worker_first_head_second(tmp_path: Path) -> None:
 
 def test_non_draft_profile_requires_completed_rollback_receipt(tmp_path: Path) -> None:
     path = tmp_path / "qualified.yaml"
-    source = (PROFILE_DIR / "ds4-flash-0731.yaml").read_text()
-    source = source.replace("status: draft", "status: qualified")
-    source = source.replace("rollback_verified: false", "rollback_verified: true")
-    source = source.replace("rollback_receipt: null", RECEIPT_YAML)
+    source = qualified_source()
     path.write_text(source)
     assert validate_profile(path).status == "qualified"
 
